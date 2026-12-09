@@ -86,11 +86,10 @@ hand.
     the other jobs.
   - `unit`: `tests/run-unit.sh <image>` for each source image: the unit tests inside the real
     Jellyfin image, so the wrapper runs on that image's bash, perl and coreutils.
-  - `images`: builds both images and runs `tests/smoke.sh` (the worker build itself runs the
-    `ldd`, sha256 and no-`/usr/lib/jellyfin-ffmpeg` checks of ADR 0009).
-  - `e2e`: `tests/e2e/run.sh` for each source image: Jellyfin from that image with the wrapper
-    image at `/opt/ssh-ffmpeg`, the worker image, a generated test movie, playback through
-    Jellyfin's API. Cases: start (and proof the job ran through the worker's shipper), an
+  - `e2e`, for each source image: builds both images (the worker build itself runs the `ldd`,
+    sha256 and no-`/usr/lib/jellyfin-ffmpeg` checks of ADR 0009), runs `tests/smoke.sh`, then
+    `tests/e2e/run.sh`: Jellyfin from that image with the wrapper image at `/opt/ssh-ffmpeg`,
+    the worker image, a generated test movie, playback through Jellyfin's API. Cases: start (and proof the job ran through the worker's shipper), an
     init-cache hit with identical bytes, a seek, and a stopped worker (local fallback).
 - **Not covered by CI**: the GPU. Runners have none, so NVENC, CUDA filters and tonemapping run
   only in a deployment; Jellyfin's default (no hardware acceleration) makes the worker encode with
@@ -140,7 +139,7 @@ another's container works the same way.
 - **Pins and Renovate**: both images pinned by tag and digest; the wrapper and worker in one
   Renovate group, since they are released together, and the Jellyfin images in the same group as
   the worker, so a Jellyfin bump and the worker that carries its ffmpeg land in one change.
-- **The check that replaces "worker FROM the Jellyfin image"**: for each Jellyfin, its image
+- **Checking the worker**: for each Jellyfin, its image
   digest must appear in the worker's sources label, mapped to the dir in its
   `FFMPEG_SSH_REMOTE`. A deployment repo can run that as a CI step (one registry request per
   image) and as a Renovate post-upgrade task that rewrites `FFMPEG_SSH_REMOTE` from the label.
@@ -163,9 +162,8 @@ transcode path), and the check above.
   still carries the callers' ffmpeg dirs.
 - **To local transcoding**: set `FFMPEG_SSH_WORKER` empty; every call runs the local binary
   (with hardware encoding set in Jellyfin, only if the Jellyfin host has that hardware).
-- **Away from this repo**: the deployment's previous setup (wrapper as a ConfigMap, a worker per
-  Jellyfin built FROM its image) is a revert of its migration change; nothing here keeps state
-  that a rollback must carry (the init cache is scratch).
+- **Away from this repo**: nothing here keeps state that a rollback must carry (the init cache
+  is scratch).
 
 ## Porting
 

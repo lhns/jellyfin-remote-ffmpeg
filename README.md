@@ -41,8 +41,8 @@ Debian-based Jellyfin images have them; the smoke test checks every listed image
 
 ## Remote ffmpeg
 
-Every ffmpeg or ffprobe call first runs `ffmpeg -version` on the worker (`ssh -n`, at most 3 s) and
-runs the local binary with the same arguments if that fails. Then:
+Every ffmpeg or ffprobe call first runs `ffmpeg -version` on the worker and runs the local binary
+with the same arguments if that fails. Then:
 
 - **The remote ffmpeg dies with its client.** sshd kills nothing when a session drops (no pty) and
   ffmpeg ignores stdin EOF, so ffmpeg reads stdin through a relay on the worker, and the wrapper
@@ -85,9 +85,8 @@ file it still holds dirty.
   ship. The wrapper's key reader signals the receiver (USR1), which exits 0 and ends ssh; the
   relay's TERM then reaches the shipper, which KILLs ffmpeg (on TERM it would drain as on `q`).
   A `q` before perl handles USR1 still goes to ffmpeg and ends the job the slow way.
-- **Timing**: ffmpeg's HLS muxer writes a segment in one go once it is complete, so Jellyfin's
-  "segment N+1 exists" rule fires at the same point as before, plus the transfer (the worker
-  polls every 100 ms).
+- **Timing**: a file reaches Jellyfin one transfer after ffmpeg renames it into place (the
+  worker polls every 100 ms).
 - **Leftovers**: a `Kill()` during a transfer leaves an empty `<playlist>.ship`, which the next
   job with that name overwrites and Jellyfin's cleanup removes. The worker removes job dirs whose
   shell is gone.
@@ -149,15 +148,15 @@ ships them before ffmpeg has produced anything ([ADR 0008](docs/adr/0008-init-re
   `-force_key_frames expr:gte(t,n_forced*<hls_time>)`) or every `-g` frames (then a segment must
   also be a multiple of `-g` frames): a cut segment is at least a frame short. Otherwise, and for
   video copy, only the next-segment rule counts.
-- **Depth 3**: Jellyfin serves segment N only once N+1 exists, so with segments 0–2 cached a
-  start at 0 never waits for ffmpeg's segment 2. Depth 3 replaces depth 2, also from a depth-2
-  hit whose own segment 2 is whole. Deeper would only cost disk.
+- **Depth 3**: with segments 0–2 cached, a start at 0 is served through segment 2 before ffmpeg
+  has produced any (the replayed 2 links 3, "N+1 links"). Depth 3 replaces depth 2, also from a
+  depth-2 hit whose own segment 2 is whole. Deeper would only cost disk.
 - **Bounds**: entries over 200 MB are not kept, and the least recently used go once the cache
   passes 2 GiB. Each ffprobe in the stop path gets 1 s and fails closed.
 
 ## Measured
 
-Numbers from the deployment this code came from (NVENC worker, 4K and HD files); each is the
+Numbers from a production deployment (NVENC worker, 4K and HD files) unless noted; each is the
 reason for the decision named.
 
 - **ControlMaster**: saves about 1 s per call.
@@ -208,7 +207,7 @@ reason for the decision named.
   `tests/run-unit.sh <image>`.
 - `tests/smoke.sh`: both images built, the wrapper image mounted into each listed Jellyfin image.
 - `tests/e2e/run.sh`: a real Jellyfin, the wrapper image, the worker image and a generated movie;
-  playback through the API (start, init-cache hit, seek, worker down).
+  playback through the API.
 - CI runs all three on every pull request ([docs/design.md](docs/design.md), "CI").
 
 ## Licence

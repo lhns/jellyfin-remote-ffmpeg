@@ -1,7 +1,7 @@
 # 0007 — Smaller probe size, for HLS playback transcodes only
 
 - Status: Accepted
-- Date: 2026-12-08, recorded 2026-12-09 (taken before this repo existed)
+- Date: 2026-12-08
 
 ## Context
 

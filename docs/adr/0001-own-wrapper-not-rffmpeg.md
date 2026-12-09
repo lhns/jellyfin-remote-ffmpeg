@@ -1,7 +1,7 @@
 # 0001 — Our own wrapper, not rffmpeg
 
 - Status: Accepted
-- Date: before 2026-12, recorded 2026-12-09 (taken before this repo existed)
+- Date: before 2026-12
 
 ## Context
 

@@ -418,7 +418,7 @@ feed() {
 }
 reader="cat"
 # A shipping job's q (Jellyfin's stop) also tells the receiver to quit without the tail. q still
-# goes to ffmpeg: before perl handles USR1 (ignored until then), the job ends as before.
+# goes to ffmpeg: before perl handles USR1 (ignored until then), the job ends through ffmpeg.
 keys() { while IFS= read -r -n1 -d '' c; do printf %s "$c"; [ "$c" = q ] && kill -USR1 $$; done; }
 
 # exec: Jellyfin's Kill() must hit ssh (or the receiver) itself.
