@@ -5,7 +5,7 @@ set -u
 self=${0##*/}                                           # ffmpeg | ffprobe
 worker=${FFMPEG_SSH_WORKER:-}
 user=${FFMPEG_SSH_USER:-root}
-key=${FFMPEG_SSH_KEY:-/opt/ssh-ffmpeg/id}
+key=${FFMPEG_SSH_KEY:-/opt/ssh-ffmpeg-key/id}
 remote=${FFMPEG_SSH_REMOTE:-/usr/lib/jellyfin-ffmpeg}
 localdir=${FFMPEG_SSH_LOCAL:-/usr/lib/jellyfin-ffmpeg}
 tmpdir=${FFMPEG_SSH_TMPDIR:-/cache/transcodes/tmp}
