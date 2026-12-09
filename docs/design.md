@@ -37,7 +37,7 @@ docs/design.md, docs/adr/
 ```
 
 The wrapper stays one file on purpose: the relay and shipper speak a private protocol with it
-(ADR 0011), and changes made to it elsewhere port as one patch ("Porting" below).
+(ADR 0011).
 
 ## Images and versions
 
@@ -174,24 +174,3 @@ transcode path), and the check above.
   (with hardware encoding set in Jellyfin, only if the Jellyfin host has that hardware).
 - **Away from this repo**: nothing here keeps state that a rollback must carry (the init cache
   is scratch).
-
-## Porting
-
-The first commit holds the wrapper, launcher and tests exactly as they were before the move. A
-patch written against those files elsewhere applies to `main` with a three-way merge, once its
-paths are remapped and its preimages are in this repo's object store:
-
-```sh
-sed -e 's#\([ab]\)/<old dir>/ffmpeg-wrapper#\1/wrapper/ffmpeg-wrapper#' \
-    -e 's#\([ab]\)/<old dir>/tests/#\1/tests/#' <patch> > ported.patch
-git hash-object -w <each preimage named in the patch's index lines, exported from the old repo>
-git apply --3way ported.patch
-```
-
-Patches port in the order they merged where they were written, each onto the result of the one
-before. Expected conflicts: comments the documentation fixes rewrote next to a hunk, and tests that
-two patches both append at the end of the same class (keep both).
-
-A ported feature brings its README section and an ADR when it decides something hard to reverse.
-Ported: the N+1 links (made always on here, ADR 0012) and the prefetch twin (ADR 0013), both as
-merged upstream. A change made upstream before the deployment migrates is ported the same way.

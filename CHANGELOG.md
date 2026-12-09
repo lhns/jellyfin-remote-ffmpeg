@@ -5,19 +5,34 @@ when tagging.
 
 ## [Unreleased]
 
-- First release as its own repo: the wrapper image (wrapper, ffprobe, ssh launcher, OpenSSH
-  client) and the worker image (sshd, jellyfin-ffmpeg 7.1.4-3 and 8.1.3-1 from Jellyfin
-  10.11.11 (`jellyfin.pgsql` fork) and 12.4).
-- The ssh launcher runs ssh on its own loader instead of the Jellyfin image's.
-- Removed the init cache's cleanup of its first on-disk layout.
-- N+1 links: once segment N is in place, N+1 is a dangling link so Jellyfin serves N at once.
-  Always on; there is no `FFMPEG_SSH_ANNOUNCE`.
-- Prefetch twin for seeking jobs (ADR 0013), identical to the version merged upstream.
-- `FFMPEG_SSH_KEY` defaults to `/opt/ssh-ffmpeg-key/id`, outside the wrapper image's mount.
-- The Jellyfin image needs bash 5.0 or later, not 4.3: the wrapper uses `$EPOCHREALTIME`.
-- The worker image installs every source's full `Depends`: joining them fused the last
-  dependency of one source with the first of the next.
-- With the worker unreachable or lacking `FFMPEG_SSH_REMOTE`, hardware ffmpeg calls fail at once
-  instead of running locally; software calls still fall back (ADR 0006).
-- The shipper ignores SIGPIPE throughout: a stop that broke the session's stdout and stderr no
-  longer kills it before its cleanup and the init cache's settle.
+## [0.1.0]
+
+First release. Two images, built and tagged together:
+
+- **`jellyfin-remote-ffmpeg`** (the wrapper, `FROM scratch`): the ffmpeg/ffprobe wrapper, an ssh
+  launcher and an OpenSSH client with its own loader and libraries, for a read-only mount
+  (a Kubernetes image volume) at `/opt/ssh-ffmpeg` in the Jellyfin container.
+- **`jellyfin-remote-ffmpeg-worker`**: sshd and the jellyfin-ffmpeg builds of Jellyfin 12.4
+  (`/usr/lib/jellyfin-ffmpeg-8.1.3-1-trixie`) and Jellyfin 10.11.11, `jellyfin.pgsql` fork
+  (`/usr/lib/jellyfin-ffmpeg-7.1.4-3-trixie`), copied byte for byte from those images.
+
+What the wrapper does (README.md):
+
+- Runs every ffmpeg and ffprobe call on the worker over one SSH ControlMaster per pod, after a
+  bounded pre-flight; the remote ffmpeg dies with its client.
+- Ships HLS playback output over the session instead of a shared transcode dir; the receiver is
+  the only writer there, and Jellyfin's `q` stops a job at once.
+- N+1 links: segment N is served as soon as it is in place.
+- An init cache on the worker replays the start of position-0 fMP4 jobs.
+- A prefetch twin reads ahead for seeking jobs.
+- Playback transcodes probe less (`-analyzeduration 5M -probesize 50M`).
+- Fallback: with no worker reachable, or the worker lacking `FFMPEG_SSH_REMOTE`, software calls
+  run on the local ffmpeg and hardware calls fail at once. An empty `FFMPEG_SSH_WORKER` runs
+  everything locally.
+
+Requirements:
+
+- In the Jellyfin image: bash 5.0 or later, perl and coreutils.
+- A runtime that can mount one image into another container (Kubernetes `ImageVolume`).
+- `FFMPEG_SSH_REMOTE` set to the worker's ffmpeg dir for that Jellyfin, and the key at
+  `FFMPEG_SSH_KEY` (default `/opt/ssh-ffmpeg-key/id`).

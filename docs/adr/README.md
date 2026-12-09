@@ -4,9 +4,6 @@ One record per hard-to-reverse decision: Status, Context, Decision, Consequences
 and the history behind a decision go in the README ("Measured") or the commit, not here. An
 accepted decision is changed only by a new record that supersedes it.
 
-Records 0001–0008 and 0011 were taken before this repo existed and are recorded here as they
-stand.
-
 | # | Title | Status |
 |---|---|---|
 | [0001](0001-own-wrapper-not-rffmpeg.md) | Our own wrapper, not rffmpeg | Accepted |
