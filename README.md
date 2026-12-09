@@ -1,0 +1,173 @@
+# jellyfin-remote-ffmpeg
+
+Run Jellyfin's ffmpeg on another host, typically one with the GPU, over SSH. Jellyfin itself
+stays unchanged: it calls a wrapper as its ffmpeg and ffprobe, and the wrapper runs the exact
+jellyfin-ffmpeg build of that Jellyfin on a worker, or the local binary when the worker is not
+there.
+
+Two images, released together:
+
+| Image | What | Used as |
+|---|---|---|
+| `ghcr.io/lhns/jellyfin-remote-ffmpeg` | the wrapper, ffprobe, an ssh launcher and an OpenSSH client with its libraries; `FROM scratch` | a read-only mount in the Jellyfin container, by default at `/opt/ssh-ffmpeg` (a Kubernetes image volume) |
+| `ghcr.io/lhns/jellyfin-remote-ffmpeg-worker` | sshd and every listed Jellyfin's ffmpeg in `/usr/lib/jellyfin-ffmpeg-<version>/` | the worker container, with the GPU |
+
+Design, release flow and deployment: [docs/design.md](docs/design.md). Decisions:
+[docs/adr](docs/adr/README.md).
+
+## Configuration
+
+Set in the Jellyfin container:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `JELLYFIN_FFMPEG` | (Jellyfin's) | `/opt/ssh-ffmpeg/bin/ffmpeg`: Jellyfin calls the wrapper |
+| `FFMPEG_SSH_WORKER` | empty | `host[:port]` of the worker; empty runs every call locally |
+| `FFMPEG_SSH_USER` | `root` | user on the worker |
+| `FFMPEG_SSH_KEY` | `/opt/ssh-ffmpeg-key/id` | private key; ssh requires it not to be group- or world-readable |
+| `FFMPEG_SSH_REMOTE` | `/usr/lib/jellyfin-ffmpeg` | the worker's ffmpeg dir for this Jellyfin: `/usr/lib/jellyfin-ffmpeg-<version>` with the worker image, `<version>` being the jellyfin-ffmpeg package version in this Jellyfin's image |
+| `FFMPEG_SSH_LOCAL` | `/usr/lib/jellyfin-ffmpeg` | the local ffmpeg dir, for the fallback |
+| `FFMPEG_SSH_TMPDIR` | `/cache/transcodes/tmp` | ffmpeg's `TMPDIR` on both sides; keep it equal to Jellyfin's `TMPDIR` |
+| `FFMPEG_SSH_SHIPDIR` | `/var/cache/ffmpeg-ship` | scratch dir on the worker for playback output and the init cache |
+| `FFMPEG_SSH_BIN` | `/opt/ssh-ffmpeg/bin/ssh` | the ssh to run |
+
+The worker needs the paths Jellyfin passes to ffmpeg at the same paths: the media library
+(read-only is enough) and Jellyfin's transcode dir. The ship dir should be local disk, private to
+the worker. Its `authorized_keys` comes from `/etc/ssh-authorized/authorized_keys` (copied at
+start, so a read-only mount with any permissions works); host keys are generated at every start.
+
+Requirements in the Jellyfin image: bash 4.3 or later, perl and coreutils. Both official and
+Debian-based Jellyfin images have them; the smoke test checks every listed image.
+
+## Remote ffmpeg
+
+Every ffmpeg or ffprobe call first runs `ffmpeg -version` on the worker (`ssh -n`, at most 3 s) and
+runs the local binary with the same arguments if that fails. Then:
+
+- **The remote ffmpeg dies with its client.** sshd kills nothing when a session drops (no pty) and
+  ffmpeg ignores stdin EOF, so ffmpeg reads stdin through a relay on the worker, and the wrapper
+  holds ssh's stdin open for as long as it lives. EOF on the worker therefore means the client is
+  gone, and the relay TERMs, then 5 s later KILLs, the session's process group.
+- **Keys reach ffmpeg unbuffered**: `q` (stop), `p`/`u` (Jellyfin's throttling pause and resume).
+  A stdin the caller closes early does not reach ffmpeg, so nothing may feed media on stdin;
+  Jellyfin does not (subtitle extraction runs with `-nostdin`).
+- **The pre-flight takes no stdin** (`ssh -n`): otherwise it takes the `?q` of Jellyfin's pause-key
+  check, and throttling never starts. **It is bounded** (`timeout 3`): through a ControlMaster
+  whose worker stopped answering, `ConnectTimeout` never applies.
+- **stdout, stderr and exit codes pass through.** A remote transcode's stdout goes to stderr
+  unless its output is stdout (last argument `-`, `pipe:` or `pipe:1`) or the call is ffprobe or a
+  capability query; the local fallback leaves stdout alone.
+- **Playback transcodes probe less**: an HLS ffmpeg call gets `-analyzeduration 5M -probesize
+  50M`, local or remote; ffprobe and every other call keep Jellyfin's values, from which subtitle
+  canvas sizes come.
+- **Arguments are quoted in-process** (`qadd`): no fork per value (see "Measured").
+- **One SSH connection per Jellyfin pod** (ControlMaster, kept 300 s), with keepalives on both
+  ends: a worker gone without a TCP close ends the master and its calls in about 40 s.
+
+Not covered: a worker that loses its client without a TCP close keeps the transcode until sshd's
+keepalive (15 s × 4) notices.
+
+## Segment shipping
+
+An HLS transcode never writes into Jellyfin's transcode dir from the worker: on a shared network
+filesystem, Jellyfin's stat of every segment on each request waits for the worker to flush each
+file it still holds dirty.
+
+- **Worker**: ffmpeg's playlist and `-hls_segment_filename` paths are rewritten into
+  `<ship dir>/<pid>/out` and `-hls_flags temp_file` is added, so a final name means complete. A
+  loop ships each finished file over the session's stdout (`FFSHIP F <size> <name>` and the
+  bytes), deletes it, and after ffmpeg exits sends the rest, the playlist last, then
+  `FFSHIP X <ffmpeg's exit status>`.
+- **Jellyfin**: the PID Jellyfin holds is a perl receiver that forks ssh. It writes each file to
+  `<playlist>.ship` and renames it into place, so it is the only writer and nothing lands after
+  Jellyfin's `Kill()`.
+- **Stop**: Jellyfin's `q` ends the job at once, without the tail ffmpeg would still encode and
+  ship. The wrapper's key reader signals the receiver (USR1), which exits 0 and ends ssh; the
+  relay's TERM then reaches the shipper, which KILLs ffmpeg (on TERM it would drain as on `q`).
+  A `q` before perl handles USR1 still goes to ffmpeg and ends the job the slow way.
+- **Timing**: ffmpeg's HLS muxer writes a segment in one go once it is complete, so Jellyfin's
+  "segment N+1 exists" rule fires at the same point as before, plus the transfer (the worker
+  polls every 100 ms).
+- **Leftovers**: a `Kill()` during a transfer leaves an empty `<playlist>.ship`, which the next
+  job with that name overwrites and Jellyfin's cleanup removes. The worker removes job dirs whose
+  shell is gone.
+- **Budget**: the relay KILLs 5 s after its TERM; everything the shipper does on a stop (the init
+  cache's checks, cleanup) must fit in that.
+
+## Init cache
+
+An fMP4 client asks for the init file (`<playlist>-1.mp4`) first, and Jellyfin answers with a job
+at position 0 that it serves only once segment 1 exists, even when the client then seeks
+elsewhere. The worker keeps the init and segments 0, 1 and, where known whole, 2 of such jobs in
+`<ship dir>/init/v2/<key>.<depth>`, so the next start of the same file with the same arguments
+ships them before ffmpeg has produced anything ([ADR 0008](docs/adr/0008-init-replay-cache.md)).
+
+- **Key**: the command line without this job's paths and playlist name; size, mtime, inode and
+  ctime of every input and of ffmpeg; the boot id.
+- **Hit**: ships the entry's files first, then runs ffmpeg with unchanged arguments and drops
+  ffmpeg's own copies of them. A copy known whole (the init, or a segment whose successor exists,
+  from an ffmpeg that did not fail) that differs from the entry's removes the entry for good.
+- **Entries**: a miss links the files aside as they ship; an entry appears, by renaming a dir of
+  links, once its last segment is known whole: segment N+1 exists, or, when the job ends (a
+  resume stops it right after segment 1), ffprobe finds it at least `-hls_time` long. That holds
+  only with keyframes forced at every `-hls_time` (Jellyfin's
+  `-force_key_frames expr:gte(t,n_forced*<hls_time>)`) or every `-g` frames (then a segment must
+  also be a multiple of `-g` frames): a cut segment is at least a frame short. Otherwise, and for
+  video copy, only the next-segment rule counts.
+- **Depth 3**: Jellyfin serves segment N only once N+1 exists, so with segments 0–2 cached a
+  start at 0 never waits for ffmpeg's segment 2. Depth 3 replaces depth 2, also from a depth-2
+  hit whose own segment 2 is whole. Deeper would only cost disk.
+- **Bounds**: entries over 200 MB are not kept, and the least recently used go once the cache
+  passes 2 GiB. Each ffprobe in the stop path gets 1 s and fails closed.
+
+## Measured
+
+Numbers from the deployment this code came from (NVENC worker, 4K and HD files); each is the
+reason for the decision named.
+
+- **ControlMaster**: saves about 1 s per call.
+- **Probe size** ([0007](docs/adr/0007-probe-size-rewrite-for-hls-only.md)): the first segment of
+  four 4K files came after 4–8 s instead of 19–30 s; PGS burn-in and TrueHD to AAC unaffected.
+- **In-process quoting**: the wrapper's own work per call fell from 0.9–1.1 s to 0.14–0.17 s in the
+  Jellyfin pod, with the remote command line byte-identical. The cause was forks (4–6 ms each
+  there, 15 ms with exec) and a char-by-char loop that is quadratic in bash under a UTF-8 locale.
+- **Segment shipping** ([0004](docs/adr/0004-playback-output-over-the-session.md)): before, each
+  stat of a segment still dirty on the worker took 0.3–5 s, and the first ~45 s of every
+  transcode stalled. The gain after the change was not measured as a number.
+- **`q` without the tail** ([0005](docs/adr/0005-receiver-is-the-only-writer.md)): the tail cost
+  about 1.3 s per seek before Jellyfin could start the next job.
+- **Init cache** ([0008](docs/adr/0008-init-replay-cache.md)): a resume reached READY in 5.7 s on a
+  hit against 8.4 s on a miss. Jellyfin serves the init of a position-0 job only once segment 1
+  exists, 5.8 s after the request without the cache.
+- **Keepalives**: a worker lost without a TCP close ends its calls in about 40 s, not at the
+  ~15 min TCP timeout.
+- **Throughput**: every playback byte passes through the one ControlMaster connection, about
+  30 MB/s in a test rig; 4K NVENC needs about 11 MB/s. Not measured in production.
+
+## Limitations and open questions
+
+- **The local fallback runs Jellyfin's arguments unchanged.** With hardware encoding set in
+  Jellyfin, those reach a host without that hardware and the transcode fails; only ffprobe and
+  software transcodes fall back usefully. Open: refuse the ffmpeg fallback and keep only ffprobe
+  local, or strip hardware arguments.
+- **A missing `FFMPEG_SSH_REMOTE` dir on the worker falls back silently**, like an unreachable
+  worker. Deployments should check that the worker carries their Jellyfin's ffmpeg
+  ([docs/design.md](docs/design.md), "Consuming the images").
+- **One worker per wrapper**: no host selection or load balancing.
+- **NVENC/CUDA only on the worker**: VA-API and QSV data paths of jellyfin-ffmpeg are not where
+  its binaries expect them in the worker image ([0009](docs/adr/0009-one-worker-image-with-every-jellyfin-ffmpeg.md)).
+
+## Development
+
+- `tests/test_ffmpeg_wrapper.py`: the wrapper against stubs (ssh that runs the remote command
+  locally, a fake ffmpeg that writes like ffmpeg's HLS muxer). Runs in each listed Jellyfin image:
+  `tests/run-unit.sh <image>`.
+- `tests/smoke.sh`: both images built, the wrapper image mounted into each listed Jellyfin image.
+- `tests/e2e/run.sh`: a real Jellyfin, the wrapper image, the worker image and a generated movie;
+  playback through the API (start, init-cache hit, seek, worker down).
+- CI runs all three on every pull request ([docs/design.md](docs/design.md), "CI").
+
+## Licence
+
+Not chosen yet. The worker image redistributes jellyfin-ffmpeg binaries (GPL-3.0); their source is
+jellyfin-ffmpeg's at the version in the dir name.
