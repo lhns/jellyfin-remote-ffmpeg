@@ -42,15 +42,12 @@ Debian-based Jellyfin images have them; the smoke test checks every listed image
 ## Remote ffmpeg
 
 Every ffmpeg or ffprobe call first runs `ffmpeg -version` on the worker and runs the local binary
-with the same arguments if that fails. Then:
-
-- **No hardware call falls back.** When the pre-flight fails, an ffmpeg call with a hardware option
-  (`-init_hw_device`, `-hwaccel*`, `-filter_hw_device`) or a hardware codec or filter
-  (`*_nvenc`, `*_cuvid`, `*_qsv`, `*_vaapi`, `*_cuda`, `*_opencl`, `hwupload`, `hwdownload`) in
-  any argument but the inputs and the output exits 1 at once with
-  `ffmpeg-wrapper: GPU worker unreachable; not running a hardware transcode locally`. ffprobe,
-  capability queries, subtitle and keyframe extraction and other software calls run locally.
-  An empty `FFMPEG_SSH_WORKER` still runs everything locally.
+with the same arguments if that fails, except a hardware call: one with a hardware option
+(`-init_hw_device`, `-hwaccel*`, `-filter_hw_device`) or a hardware codec or filter (`*_nvenc`,
+`*_cuvid`, `*_qsv`, `*_vaapi`, `*_cuda`, `*_opencl`, `hwupload`, `hwdownload`) in any argument
+but the inputs and the output. That exits 1 at once with `ffmpeg-wrapper: GPU worker
+unreachable; not running a hardware transcode locally`. An empty `FFMPEG_SSH_WORKER` runs
+everything locally. Then:
 
 - **The remote ffmpeg dies with its client.** sshd kills nothing when a session drops (no pty) and
   ffmpeg ignores stdin EOF, so ffmpeg reads stdin through a relay on the worker, and the wrapper
@@ -197,12 +194,11 @@ reason for the decision named.
 
 ## Limitations and open questions
 
-- **Software calls fall back with Jellyfin's arguments unchanged**: a software transcode runs on
-  the Jellyfin host's CPU, and hardware transcodes fail instead (see "Remote ffmpeg").
-- **A missing `FFMPEG_SSH_REMOTE` dir on the worker counts as an unreachable worker**: hardware
-  transcodes fail with the message above, software calls run locally. Deployments should check
-  that the worker carries their Jellyfin's ffmpeg ([docs/design.md](docs/design.md), "Consuming
-  the images").
+- **Without the worker only software calls work**: a failed pre-flight, a missing
+  `FFMPEG_SSH_REMOTE` dir included, fails hardware transcodes ("Remote ffmpeg") and runs
+  everything else on the Jellyfin host's CPU with Jellyfin's arguments unchanged. Deployments
+  should check that the worker carries their Jellyfin's ffmpeg ([docs/design.md](docs/design.md),
+  "Consuming the images").
 - **One worker per wrapper**: no host selection or load balancing.
 - **NVENC/CUDA only on the worker**: VA-API and QSV data paths of jellyfin-ffmpeg are not where
   its binaries expect them in the worker image ([0009](docs/adr/0009-one-worker-image-with-every-jellyfin-ffmpeg.md)).
