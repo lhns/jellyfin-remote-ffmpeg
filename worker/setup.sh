@@ -4,8 +4,9 @@
 set -eu
 share=/usr/share/jellyfin-remote-ffmpeg
 
-# Dependencies of every build, as one `apt-get satisfy` so the versions agree.
-deps=$(cat "$share"/depends/*)
+# Dependencies of every build, as one `apt-get satisfy` so the versions agree. Each file is one
+# Depends field without a newline: the comma keeps two files' ends from fusing.
+deps=$(for f in "$share"/depends/*; do cat "$f"; printf ', '; done)
 set -f
 IFS=,
 set --
@@ -37,6 +38,7 @@ $(cat "$share"/sources/*)
 EOT
 [ $fail = 0 ] || exit 1
 
+# shellcheck disable=SC2013  # dir names and library paths have no spaces
 for d in $(cut -d' ' -f1 "$share"/sources/* | sed 's|^|/usr/lib/|'); do
   for f in "$d/dist/ffmpeg" "$d/dist/ffprobe" $(find "$d/dist/lib" -type f); do
     [ "$(head -c4 "$f" | od -An -c | tr -d ' ')" = '177ELF' ] || continue
@@ -44,6 +46,7 @@ for d in $(cut -d' ' -f1 "$share"/sources/* | sed 's|^|/usr/lib/|'); do
     if grep -q 'not found' /tmp/ldd.out; then echo "$f:"; grep 'not found' /tmp/ldd.out; fail=1; fi
     # A library that exists in this version's dist/lib must come from there, never from another
     # version or the system.
+    # shellcheck disable=SC2013
     for p in $(grep -o '=> /[^ ]*' /tmp/ldd.out | cut -c4-); do
       case $p in "$d"/dist/lib/*) continue;; esac
       if [ -e "$d/dist/lib/${p##*/}" ]; then echo "$f: ${p##*/} resolves to $p"; fail=1; fi
