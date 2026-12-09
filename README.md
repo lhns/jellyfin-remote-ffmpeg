@@ -213,5 +213,5 @@ reason for the decision named.
 
 ## Licence
 
-Not chosen yet. The worker image redistributes jellyfin-ffmpeg binaries (GPL-3.0); their source is
-jellyfin-ffmpeg's at the version in the dir name.
+GPL-3.0 (`LICENSE`). The worker image redistributes jellyfin-ffmpeg binaries (GPL-3.0); their source
+is jellyfin-ffmpeg's at the version in the dir name.
