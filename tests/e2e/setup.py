@@ -47,11 +47,14 @@ st, r = rq("POST", "/Library/VirtualFolders?name=Movies&collectionType=movies&re
            {"LibraryOptions": {"PathInfos": [{"Path": "/media/movies"}], "EnableRealtimeMonitor": False}}, tok=tok)
 if st not in (200, 204):
     sys.exit(f"library failed: {st} {r}")
-for _ in range(120):
+for i in range(120):
     st, it = rq("GET", "/Items?Recursive=true&IncludeItemTypes=Movie", tok=tok)
     if st == 200 and it["TotalRecordCount"] >= 1:
         print("item", it["Items"][0]["Id"])
         break
+    # Jellyfin 12.4 can finish the library's first scan without the item; scan again.
+    if i % 10 == 9:
+        rq("POST", "/Library/Refresh", tok=tok)
     time.sleep(2)
 else:
     sys.exit("movie was not scanned")
