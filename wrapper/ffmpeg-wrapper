@@ -131,12 +131,22 @@ rm -rf "$d" "$ic/.$$" "$ic/.$$c" && mkdir -p "$d/out" || exit 1
 # The relay's TERM to the group must not cut the cleanup short. A file created by a ffmpeg that
 # is still dying can make the first rm fail.
 trap 'trap "" TERM; rm -rf "$ic/.$$" "$ic/.$$c"; rm -rf "$d" 2>/dev/null || { sleep 1; rm -rf "$d"; }' EXIT
+# Stops the prefetch twin (README.md, "Prefetch twin") with a TERM, which timeout passes on (a
+# KILL would orphan its ffmpeg). Only while $tw is still a child of this shell: the twin is long
+# gone by the end of most jobs, and its pid may have been reused. 2>/dev/null first: after a stop
+# stderr is a broken pipe, and the shell's "cannot open" there would SIGPIPE it before cleanup.
+unprefetch() {
+  [ -n "$tw" ] && read -r qx 2>/dev/null <"/proc/$tw/stat" &&
+    case $qx in "$tw ("*") "?" $$ "*) kill "$tw" 2>/dev/null;; esac
+  tw=
+}
 # KILL: ffmpeg drains its pipeline on TERM as on q, and nobody wants this output any more. No
 # wait: here it can hang until the relay's KILL, 5 s after its TERM, which skips the cleanup; so
 # the job dir goes first and settle is bounded.
-trap 'trap "" TERM INT HUP; [ -z "$f" ] || kill -9 "$f" 2>/dev/null; rm -rf "$d"; settle; exit 143' TERM INT HUP
+trap 'trap "" TERM INT HUP; [ -z "$f" ] || kill -9 "$f" 2>/dev/null; unprefetch
+  rm -rf "$d"; settle; exit 143' TERM INT HUP
 put() { s=$(wc -c <"$1") && printf 'FFSHIP F %s %s\n' "$s" "$2" && cat "$1" && rm "$1"; }
-ff=$3 f=''                                               # env TMPDIR=… <ffmpeg> <arguments>
+ff=$3 f='' tw=''                                         # env TMPDIR=… <ffmpeg> <arguments>
 argc=$# i=0 p='' init='' tf='' ss='' in='' sp='' st=${pl%.m3u8} k='' ht='' kg='' kx='' vc=''
 for a in "$@"; do
   [ $i = 0 ] && set --
@@ -235,6 +245,34 @@ settle() {
     if whole 2; then commit 3; else commit 2; fi
   fi
 }
+# Prefetch twin (README.md, "Prefetch twin"). $1 = 1 runs it, else only checks. Allowlist: an
+# unknown option is never copied, and anything unexpected starts no twin.
+prefetch() {
+  q=$1 qt=$2 qn=0 qp='' qi='' qs='' qm=''
+  shift 2
+  case $qt in ''|*[!0-9]*) return 1;; esac
+  for qa in "$@"; do
+    qn=$((qn + 1))
+    [ $qn = 1 ] && set --
+    if [ $qn -le 3 ]; then                                # env TMPDIR=… <ffmpeg>
+      set -- "$@" "$qa"
+      [ $qn = 3 ] && set -- "$@" -nostdin -v error
+    elif [ -z "$qi" ]; then
+      case $qp in
+        -ss) qs=1; set -- "$@" -ss "$qa";;
+        -analyzeduration|-probesize|-f) set -- "$@" "$qp" "$qa";;
+        -i) [ -f "${qa#file:}" ] || return 1; set -- "$@" -i "$qa"; qi=1;;
+      esac
+    elif [ "$qp" = -map ]; then
+      case $qa in 0:*) qm=1; set -- "$@" -map "$qa";; -*|[1-9]*:*) ;; *) return 1;; esac
+    fi
+    qp=$qa
+  done
+  [ -n "$qs" ] && [ -n "$qm" ] || return 1
+  [ "$q" = 1 ] || return 0
+  exec timeout --foreground -s KILL 10 "$@" -c copy -t $((2 * qt + 1)) -f null -
+}
+prefetch 0 "$ht" "$@" && { prefetch 1 "$ht" "$@" </dev/null >/dev/null 2>&1 & tw=$!; }
 exec 5<&0
 "$@" <&5 >&2 5<&- &
 f=$!
@@ -298,6 +336,7 @@ exec 5<&-
 s=$!
 wait $f
 r=$? f=
+unprefetch
 echo $r >"$d/done"
 # A failed sweep means the receiver is gone: a stop, as is SIGPIPE on the trailer, which would
 # otherwise skip settle and the cleanup.

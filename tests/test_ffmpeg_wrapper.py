@@ -46,7 +46,7 @@ class Wrapper(unittest.TestCase):
         os.chmod(p, os.stat(p).st_mode | stat.S_IEXEC)
         return p
 
-    def run_wrapper(self, self_name, args, remote=True, ssh_up=True):
+    def run_wrapper(self, self_name, args, remote=True, ssh_up=True, raw=False):
         env = dict(os.environ, OUT=self.out, FFMPEG_SSH_BIN=self.ssh,
                    FFMPEG_SSH_TMPDIR=os.path.join(self.d, "tmp"),
                    FFMPEG_SSH_LOCAL=os.path.join(self.d, "local"),
@@ -59,6 +59,8 @@ class Wrapper(unittest.TestCase):
         with open(self.out, "rb") as f:
             got = f.read().decode().split("\0")[:-1]
         if remote and ssh_up:  # the remote command line is the last ssh argument
+            if raw:
+                return got[-1]
             got = shlex.split(got[-1])
             got = got[got.index("/remote/" + self_name) + 1:]
         return got
@@ -107,6 +109,21 @@ class Wrapper(unittest.TestCase):
     def test_failed_preflight_falls_back_and_rewrites(self):
         self.ssh = self.stub("ssh_down", "#!/bin/sh\nexit 1\n")
         self.assertEqual(self.run_wrapper("ffmpeg", HLS, ssh_up=False), HLS_REWRITTEN)
+
+    def test_no_twin_outside_shipping(self):
+        # The prefetch twin lives in the shipper, which only shipping HLS calls carry.
+        seek = ["-ss", "30", "-i", "file:/media/a.mkv", "-map", "0:0"]
+        for name, args in (("ffmpeg", seek + ["-f", "null", "-"]), ("ffprobe", seek),
+                           ("ffmpeg", seek + HLS[6:] + ["-version"])):
+            self.assertNotIn("prefetch", self.run_wrapper(name, args, raw=True))
+        self.assertIn("prefetch", self.run_wrapper("ffmpeg", seek + HLS[6:], raw=True))
+
+    def test_no_twin_on_local_fallback(self):
+        # The CPU fallback execs the local ffmpeg, once.
+        self.stub(os.path.join("local", "ffmpeg"), '#!/bin/sh\nprintf "%s\\0" "$@" >> "$OUT"\n')
+        seek = ["-ss", "30", "-i", "file:/media/a.mkv", "-map", "0:0"] + HLS[6:]
+        got = self.run_wrapper("ffmpeg", seek, remote=False)
+        self.assertEqual(got, seek)
 
     def test_local_fallback_leaves_others(self):
         args = ["-analyzeduration", "200M", "-probesize", "1G", "/media/a.mkv"]
@@ -187,6 +204,16 @@ SSH_SLOW = ('#!/bin/sh\nfor a; do last=$a; done\ncase "$last" in -version) exit 
             'setsid -w sh -c "$last" | perl -e \'$|=1; while (sysread(STDIN, $b, 65536)) '
             '{ print $b; select(undef, undef, undef, 0.06) }\'\n')
 
+# The same, but the session's output is drained once the client is gone, as by an sshd that has
+# not noticed yet: the worker then lives on until the relay ends it.
+SSH_DRAIN = ('#!/bin/sh\nfor a; do last=$a; done\ncase "$last" in -version) exit 0;; esac\n'
+             'setsid -w sh -c "$last" | perl -e \'$SIG{PIPE} = "IGNORE"; while (sysread(STDIN, $b, 65536)) '
+             '{ syswrite(STDOUT, $b) or last } while (sysread(STDIN, $b, 65536)) {}\'\n')
+
+# The same with the worker's stderr on the session's stdout: a stray shell message breaks the records.
+SSH_ERR = ('#!/bin/sh\nfor a; do last=$a; done\ncase "$last" in -version) exit 0;; esac\n'
+           'exec setsid -w sh -c "$last" 2>&1\n')
+
 # Playlist names as Jellyfin's: hashes, which no other argument contains.
 X, Y = "0123456789abcdef", "fedcba9876543210"
 
@@ -199,6 +226,27 @@ FAKE_FFMPEG = r'''#!/usr/bin/env python3
 import os, random, sys, threading, time
 WHOLE = b"#WHOLE#"
 a = sys.argv[1:]
+if a[-1] == "-":  # the prefetch twin: records itself next to $FAKE_PID, then sleeps $FAKE_TWIN_SLEEP
+    import signal
+    t = os.path.join(os.path.dirname(os.environ["FAKE_PID"]), "twin.")
+    if os.environ.get("FAKE_TWIN_NOTERM"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    def isopen(x):
+        try:
+            return os.fstat(x) is not None
+        except OSError:
+            return False
+    fds = " ".join("%d=%s" % (x, os.readlink("/proc/self/fd/%d" % x)) for x in range(10) if isopen(x))
+    with open(t + "fds", "w") as f:
+        f.write(fds)
+    with open(t + "argv", "w") as f:
+        f.write("\0".join(a))
+    with open(t + "pid", "w") as f:
+        f.write(str(os.getpid()))
+    if os.environ.get("FAKE_TWIN_NOISE"):
+        os.write(1, b"twin stdout\n"); os.write(2, b"twin stderr\n")
+    time.sleep(float(os.environ.get("FAKE_TWIN_SLEEP", "0")))
+    sys.exit(int(os.environ.get("FAKE_TWIN_RC", "0")))
 with open(os.environ["FAKE_PID"], "w") as f:
     f.write(str(os.getpid()))
 with open(os.environ["FAKE_ARGV"], "w") as f:
@@ -310,10 +358,10 @@ class Shipping(unittest.TestCase):
                 pass
 
     def start(self, segments, delay=0.0, rc=0, start=0, seed="a", fmp4=True, name="x",
-              inp="file:/media/a.mkv", ss=(), extra=(), env=None):
+              inp="file:/media/a.mkv", ss=(), extra=(), env=None, pre=(), ht="3"):
         ext = "mp4" if fmp4 else "ts"
-        args = ["-analyzeduration", "200M", "-probesize", "1G", *ss, "-i", inp, *extra,
-                "-f", "hls", "-hls_time", "3"]
+        args = ["-analyzeduration", "200M", "-probesize", "1G", *pre, *ss, "-i", inp, *extra,
+                "-f", "hls", "-hls_time", ht]
         if fmp4:
             args += ["-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", name + "-1.mp4"]
         args += ["-start_number", str(start), "-hls_segment_filename", "%s/%s%%d.%s" % (self.t, name, ext),
@@ -510,8 +558,8 @@ class Shipping(unittest.TestCase):
         self.assertEqual(p.wait(timeout=30), 0)
 
     # Init cache: a position-0 fMP4 job replays the cached init and segments 0 and 1 first.
-    def media(self):
-        m = os.path.join(self.d, "a.mkv")
+    def media(self, name="a.mkv"):
+        m = os.path.join(self.d, name)
         if not os.path.exists(m):
             with open(m, "wb") as f:
                 f.write(b"media")
@@ -926,6 +974,157 @@ class Shipping(unittest.TestCase):
         self.assertTrue(self.replayed())
         self.assertEqual(self.links(), [])
         self.assertIn(Y + "3.mp4", [f for ln, _ in done() for f in ln])  # after the replayed 2
+
+    # Prefetch twin: a seeking job also runs a demux-only ffmpeg on its input, bounded and never
+    # outliving the job (README, "Prefetch twin").
+    TWIN_PRE = ("-f", "matroska", "-init_hw_device", "cuda=cu:0", "-filter_hw_device", "cu", "-hwaccel", "cuda",
+                "-hwaccel_output_format", "cuda", "-noautorotate", "-threads", "1")
+    TWIN_MAP = ("-noautoscale", "-map", "0:0", "-map", "0:1", "-map", "-0:s", "-codec:v:0", "h264_nvenc")
+
+    def twin_job(self, segments=3, ss=("-ss", "30"), extra=TWIN_MAP, twin_env=None, **kw):
+        kw.setdefault("inp", self.media())
+        kw.setdefault("pre", self.TWIN_PRE)
+        return self.start(segments, kw.pop("delay", 0.05), ss=ss, extra=extra, env=twin_env, **kw)
+
+    def twin(self, what):
+        with open(os.path.join(self.d, "twin." + what)) as f:
+            return f.read()
+
+    def twin_started(self):
+        return os.path.exists(os.path.join(self.d, "twin.pid"))
+
+    def twin_gone(self):
+        try:
+            os.kill(int(self.twin("pid")), 0)
+        except OSError:
+            return True
+        return False
+
+    def assert_no_twin(self, **kw):
+        self.assertEqual(self.twin_job(**kw).wait(timeout=60), 0)
+        time.sleep(0.5)
+        self.assertFalse(self.twin_started())
+
+    def test_twin_reads_the_jobs_input_and_streams_only(self):
+        p = self.twin_job()
+        self.assertEqual(p.wait(timeout=60), 0)
+        self.wait_for(self.twin_started)
+        self.assertEqual(self.twin("argv").split("\0"), [
+            "-nostdin", "-v", "error", "-analyzeduration", "5M", "-probesize", "50M", "-f", "matroska",
+            "-ss", "30", "-i", self.media(), "-map", "0:0", "-map", "0:1",
+            "-c", "copy", "-t", "7", "-f", "null", "-"])
+        self.assert_shipped_as_written()
+
+    def test_twin_length_follows_hls_time(self):
+        self.assertEqual(self.twin_job(ht="6").wait(timeout=60), 0)
+        self.wait_for(self.twin_started)
+        self.assertEqual(self.twin("argv").split("\0")[-5:-3], ["-t", "13"])
+
+    def test_twin_quotes_paths(self):
+        inp = self.media("a b's $HOME.mkv")
+        self.assertEqual(self.twin_job(inp=inp).wait(timeout=60), 0)
+        self.wait_for(self.twin_started)
+        a = self.twin("argv").split("\0")
+        self.assertEqual(a[a.index("-i") + 1], inp)
+
+    def test_no_twin_without_input_seek(self):
+        self.assert_no_twin(ss=())
+
+    def test_no_twin_for_output_seek(self):
+        self.assert_no_twin(ss=(), extra=self.TWIN_MAP + ("-ss", "30"))
+
+    def test_no_twin_for_non_file_input(self):
+        self.assert_no_twin(inp="file:" + self.d)  # a directory
+        self.assert_no_twin(inp="http://x/a.mkv", name="y")
+
+    def test_no_twin_for_filter_output_map(self):
+        self.assert_no_twin(extra=("-filter_complex", "[0:0]scale[v]", "-map", "[v]", "-map", "0:1"))
+
+    def test_no_twin_without_input_0_map(self):
+        self.assert_no_twin(extra=("-map", "1:0", "-map", "-0:s"))
+
+    def test_no_twin_without_integer_hls_time(self):
+        self.assert_no_twin(ht="2.5")
+        self.assert_no_twin(ht="", name="y")
+
+    def test_no_twin_on_init_cache_hit(self):
+        self.job(X, "a", extra=self.TWIN_MAP)
+        self.job(Y, "b", extra=self.TWIN_MAP)
+        self.assertTrue(self.replayed())
+        self.assertFalse(self.twin_started())
+
+    def test_twin_fds_are_dev_null(self):
+        self.assertEqual(self.twin_job().wait(timeout=60), 0)
+        self.wait_for(self.twin_started)
+        fds = dict(x.split("=", 1) for x in self.twin("fds").split())
+        self.assertEqual([fds.get(x) for x in "012"], ["/dev/null"] * 3)
+        self.assertNotIn("5", fds)  # the main job's key pipe
+
+    def test_twin_failure_and_output_leave_the_job_alone(self):
+        p = self.twin_job(rc=3, twin_env={"FAKE_TWIN_RC": "1", "FAKE_TWIN_NOISE": "1"})
+        self.assertEqual(p.wait(timeout=60), 3)
+        self.assertTrue(self.twin_started())
+        self.assertEqual(self.files(), sorted(os.listdir(self.copy)))
+        self.assert_shipped_as_written()
+        self.assert_worker_clean()
+
+    def test_twin_ends_with_the_job(self):
+        t = time.time()
+        p = self.twin_job(twin_env={"FAKE_TWIN_SLEEP": "60"})
+        self.assertEqual(p.wait(timeout=60), 0)
+        self.assertLess(time.time() - t, 8)  # a running twin holds nothing open
+        self.wait_for(self.twin_gone, timeout=3)
+        self.assert_shipped_as_written()
+        self.assert_worker_clean()
+
+    def twin_stop(self, how, env):
+        p = self.twin_job(segments=-1, delay=0.15, twin_env=env)
+        self.wait_for(lambda: len(self.segments()) >= 2 and self.twin_started())
+        t = time.time()
+        if how == "q":
+            self.key(p, b"q\n")
+        else:
+            os.kill(p.pid, signal.SIGKILL)
+        p.wait(timeout=30)
+        return t
+
+    def test_twin_ends_on_q(self):
+        self.twin_stop("q", {"FAKE_TWIN_SLEEP": "60"})
+        self.wait_for(self.twin_gone, timeout=3)
+        self.assert_fake_gone()
+        self.assert_worker_clean()
+
+    def test_twin_ends_when_the_client_dies(self):
+        self.twin_stop("kill", {"FAKE_TWIN_SLEEP": "60"})
+        self.wait_for(self.twin_gone, timeout=3)
+        self.assert_fake_gone()
+
+    def test_twin_ignoring_term_dies_with_the_session_group(self):
+        # The relay KILLs its process group 5 s after the TERM, before the twin's own 10 s bound.
+        self.ssh = self.exe("ssh_drain", SSH_DRAIN)
+        t = self.twin_stop("kill", {"FAKE_TWIN_SLEEP": "60", "FAKE_TWIN_NOTERM": "1"})
+        self.wait_for(self.twin_gone, timeout=8)
+        self.assertLess(time.time() - t, 7.5)
+
+    def test_stopping_a_finished_twin_writes_nothing(self):
+        # Long gone by the job's end, the twin's pid is no file in /proc. A shell message about that
+        # would corrupt the records here and, after a stop, SIGPIPE the shipper before its cleanup.
+        self.ssh = self.exe("ssh_err", SSH_ERR)
+        self.assertEqual(self.twin_job(segments=3, delay=0.3).wait(timeout=60), 0)
+        self.assertTrue(self.twin_started())
+        self.assertEqual(self.files(), sorted(os.listdir(self.copy)))
+        self.assert_shipped_as_written()
+        self.assert_worker_clean()
+
+    def test_twin_bounded(self):
+        p = self.twin_job(segments=-1, delay=0.15, twin_env={"FAKE_TWIN_SLEEP": "60", "FAKE_TWIN_NOTERM": "1"})
+        self.wait_for(self.twin_started)
+        t = time.time()
+        self.wait_for(self.twin_gone, timeout=12)
+        self.assertGreater(time.time() - t, 8)
+        self.assertIsNone(p.poll())  # the job runs on
+        self.key(p, b"q\n")
+        self.assertEqual(p.wait(timeout=30), 0)
 
 
 if __name__ == "__main__":
