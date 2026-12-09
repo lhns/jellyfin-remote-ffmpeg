@@ -17,3 +17,5 @@ when tagging.
 - The Jellyfin image needs bash 5.0 or later, not 4.3: the wrapper uses `$EPOCHREALTIME`.
 - The worker image installs every source's full `Depends`: joining them fused the last
   dependency of one source with the first of the next.
+- With the worker unreachable or lacking `FFMPEG_SSH_REMOTE`, hardware ffmpeg calls fail at once
+  instead of running locally; software calls still fall back (ADR 0006).

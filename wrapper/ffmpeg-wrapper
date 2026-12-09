@@ -58,12 +58,42 @@ sshopts=(-q
 [ "$port" != "$worker" ] && sshopts+=(-p "$port")
 target="$user@$host"
 
-# Pre-flight on every call, no stored host state: any failure runs the local binary. Also warms
-# the ControlMaster the real call reuses.
+# A capability/probe query (also "-h encoder=h264_nvenc"): never a transcode.
+cap=0
+for a in "$@"; do
+  case "$a" in
+    -version|-encoders|-decoders|-hwaccels|-filters|-h|-muxers|-fp_format) cap=1; break;;
+  esac
+done
+
+# A hardware ffmpeg call: a hardware option, or a hardware codec or filter in any value but the
+# inputs and the last argument (file names are free text).
+hwcall() {
+  local a prev='' n=0
+  [ "$self" = ffmpeg ] && [ "$cap" = 0 ] || return 1
+  for a; do
+    n=$((n + 1))
+    if [ "$prev" != -i ] && [ $n != $# ]; then
+      case $a in
+        -init_hw_device|-hwaccel|-hwaccel_*|-filter_hw_device) return 0;;
+        *_nvenc*|*_cuvid*|*_qsv*|*_vaapi*|*_cuda*|*_opencl*|*hwupload*|*hwdownload*) return 0;;
+      esac
+    fi
+    prev=$a
+  done
+  return 1
+}
+
+# Pre-flight on every call, no stored host state: any failure runs the local binary, except for a
+# hardware call, which fails at once (ADR 0006). Also warms the ControlMaster the real call reuses.
 # -n: without it this ssh eats stdin meant for the real call, e.g. the "?q" of Jellyfin's
 # pause-key check, which then finds no "p" key and never throttles.
 # timeout: through a ControlMaster whose worker stopped answering, ConnectTimeout never applies.
 if ! timeout 3 "$ssh" -n "${sshopts[@]}" "$target" "$remote/ffmpeg" -version >/dev/null 2>&1; then
+  if hwcall "$@"; then
+    echo "ffmpeg-wrapper: GPU worker unreachable; not running a hardware transcode locally" >&2
+    exit 1
+  fi
   run_local "$@"
 fi
 
@@ -96,14 +126,9 @@ wait $p'
 # ffprobe, any ffmpeg call carrying a capability/probe flag, and one whose output is stdout
 # (last argument -, pipe: or pipe:1; IntroSkipper reads frames there) keep stdout on stdout.
 # A real transcode routes stdout -> stderr.
-special=0
+special=$cap
 [ "$self" = ffprobe ] && special=1
 [ $# -gt 0 ] && case "${@: -1}" in -|pipe:|pipe:1) special=1;; esac
-for a in "$@"; do
-  case "$a" in
-    -version|-encoders|-decoders|-hwaccels|-filters|-h|-muxers|-fp_format) special=1; break;;
-  esac
-done
 
 # Playback transcodes write on the worker's own disk and the files come back over this session
 # (README.md, "Segment shipping"): Jellyfin stats every segment on each request, and a stat of a
