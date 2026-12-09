@@ -34,7 +34,7 @@ test -L $b/ffprobe
 $b/ssh -V
 FFMPEG_SSH_WORKER= $b/ffmpeg -version | head -n1
 FFMPEG_SSH_WORKER= $b/ffprobe -version | head -n1
-[ "${BASH_VERSINFO[0]}" -gt 4 ] || { [ "${BASH_VERSINFO[0]}" = 4 ] && [ "${BASH_VERSINFO[1]}" -ge 3 ]; }
+[ "${BASH_VERSINFO[0]}" -ge 5 ]
 perl -v >/dev/null
 timeout --version | head -n1
 '

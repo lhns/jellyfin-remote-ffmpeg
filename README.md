@@ -36,7 +36,7 @@ The worker needs the paths Jellyfin passes to ffmpeg at the same paths: the medi
 the worker. Its `authorized_keys` comes from `/etc/ssh-authorized/authorized_keys` (copied at
 start, so a read-only mount with any permissions works); host keys are generated at every start.
 
-Requirements in the Jellyfin image: bash 4.3 or later, perl and coreutils. Both official and
+Requirements in the Jellyfin image: bash 5.0 or later, perl and coreutils. Both official and
 Debian-based Jellyfin images have them; the smoke test checks every listed image.
 
 ## Remote ffmpeg
