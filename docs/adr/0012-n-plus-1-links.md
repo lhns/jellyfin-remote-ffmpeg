@@ -1,7 +1,7 @@
 # 0012 — Segment N+1 is announced with a dangling link, always
 
 - Status: Accepted
-- Date: 2026-12-09
+- Date: 2026-12-09, amended 2026-12-09 (mechanism moved to the README)
 
 ## Context
 
@@ -14,15 +14,14 @@ announce N+1.
 
 ## Decision
 
-- **Once N is in place, the receiver makes N+1 a symlink** to
-  `/dev/null/ffmpeg-wrapper-<pid>-<time>`, a path that cannot exist. ffmpeg's real N+1 is renamed
-  over it; `symlink` never replaces an existing file.
+How it works and who removes the links: [README.md, "N+1 links"](../../README.md#n1-links).
+
+- **Once N is in place, the receiver makes N+1 a symlink to a path that cannot exist**; ffmpeg's
+  real N+1 is renamed over it.
 - **A dangling link, not an empty file**: `File.Exists` is true for it, so Jellyfin serves N, while
   a request for N+1 itself, should the link outlive its job, is a 404 rather than a 200 with an
   empty segment, which a player would take as data.
-- **Only links to the job's own target are removed**: by the receiver on every exit it sees, by the
-  wrapper's stdin feeder after the receiver was SIGKILLed, and by the next job with that playlist
-  name for a SIGKILLed job's link. A file, or another job's or a foreign link, is never touched.
+- **Only links to the job's own target are removed**, never a file or another job's link.
 - **Always on**, no switch: it changes no ffmpeg argument and no file content, only when Jellyfin
   answers; an off path would be a second, untested behaviour to keep.
 

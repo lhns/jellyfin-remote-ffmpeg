@@ -1,7 +1,7 @@
 # 0013 — A seeking job prefetches its input with a demux-only twin
 
 - Status: Accepted
-- Date: 2026-12-09
+- Date: 2026-12-09, amended 2026-12-09 (mechanism moved to the README)
 
 ## Context
 
@@ -12,14 +12,15 @@ main job's output, never touch the GPU and never outlive the job.
 
 ## Decision
 
-- **A shipping job with `-ss` before a regular-file `-i` also runs a second ffmpeg**: the main
-  job's input options from an allowlist (`-ss`, `-analyzeduration`, `-probesize`, input `-f`, the
-  first `-i`) and its positive `-map 0:…`, then `-c copy -t <2 × hls_time + 1> -f null -`.
-- **Allowlist, fail closed**: an unknown option is never copied (a copied `-init_hw_device` alone
-  starts CUDA), and anything unexpected starts no twin.
-- **Bounded and owned by the job**: `timeout --foreground -s KILL 10` keeps it in the session's
-  process group, which the relay kills; the shipper TERMs it when ffmpeg ends or on a stop, only
-  while its pid is still the shipper's child. Its output and status are discarded.
+How it works, its arguments and bounds: [README.md, "Prefetch twin"](../../README.md#prefetch-twin).
+
+- **A shipping job that seeks into a regular file also runs a demux-only ffmpeg** over the same
+  input, for the first segments' span, while the main job starts the GPU.
+- **Allowlist, fail closed**: only the main job's input options and its own input-0 streams are
+  copied. An unknown option is never copied (a copied `-init_hw_device` alone starts CUDA), and
+  anything unexpected starts no twin.
+- **Bounded and owned by the job**: it stays in the session's process group, has its own wall
+  bound, is stopped with the job, and its output and status are discarded.
 - **Not for position-0 jobs** (their gain is unmeasured and the init cache serves them) nor the
   local fallback.
 
