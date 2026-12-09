@@ -253,6 +253,7 @@ SSH_DRAIN = (SSH_HEAD +
 
 # The same with the worker's stderr on the session's stdout: a stray shell message breaks the records.
 SSH_ERR = SSH_HEAD + 'exec setsid -w sh -c "$last" 2>&1\n'
+SSH_SLOW_ERR = SSH_SLOW.replace('"$last" |', '"$last" 2>&1 |')
 
 # Playlist names as Jellyfin's: hashes, which no other argument contains.
 X, Y = "0123456789abcdef", "fedcba9876543210"
@@ -395,7 +396,7 @@ class Shipping(unittest.TestCase):
                 pass
 
     def start(self, segments, delay=0.0, rc=0, start=0, seed="a", fmp4=True, name="x",
-              inp="file:/media/a.mkv", ss=(), extra=(), env=None, pre=(), ht="3"):
+              inp="file:/media/a.mkv", ss=(), extra=(), env=None, pre=(), ht="3", stdio=subprocess.DEVNULL):
         ext = "mp4" if fmp4 else "ts"
         args = ["-analyzeduration", "200M", "-probesize", "1G", *pre, *ss, "-i", inp, *extra,
                 "-f", "hls", "-hls_time", ht]
@@ -412,7 +413,7 @@ class Shipping(unittest.TestCase):
                    FAKE_RC=str(rc), FAKE_SEED=seed, **(env or {}))
         # Like Jellyfin: stdin a pipe held open, its own process (group) for Kill().
         p = subprocess.Popen([BASH, self.wrapper, *args], env=env, stdin=subprocess.PIPE,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                             stdout=stdio, stderr=stdio, start_new_session=True)
         self.procs.append(p)
         return p
 
@@ -963,6 +964,17 @@ class Shipping(unittest.TestCase):
         self.assert_quiet(2)
         self.assert_shipped_as_written()
 
+    def test_links_receiver_sigkill_with_closed_stdio(self):
+        # Jellyfin gone too: the feeder must remove the link with no stdout or stderr to write to.
+        p = self.start(segments=-1, delay=0.15, stdio=subprocess.PIPE)
+        p.stdout.close()
+        p.stderr.close()
+        self.wait_for(lambda: len(self.segments()) >= 3 and self.links())
+        os.kill(p.pid, signal.SIGKILL)
+        p.wait(timeout=30)
+        self.wait_for(lambda: not self.links(), timeout=4)
+        self.assert_fake_gone()
+
     def test_links_never_replaces_or_removes_a_real_file(self):
         # A restart below an old job's segments: x3 is real and stays.
         with open(os.path.join(self.t, "x3.mp4"), "wb") as f:
@@ -1141,6 +1153,53 @@ class Shipping(unittest.TestCase):
         self.assertEqual(self.files(), sorted(os.listdir(self.copy)))
         self.assert_shipped_as_written()
         self.assert_worker_clean()
+
+    # A stop with the session's stdout and stderr both gone (SSH_ERR: the receiver held both). The
+    # shipper must still clean up and settle, whatever its shell writes after the stop.
+
+    def test_broken_stdio_stop_position_0(self):
+        self.ssh = self.exe("ssh_err", SSH_ERR)
+        self.stop_mid_stream("q")
+
+    def test_broken_stdio_stop_position_0_settles(self):
+        self.ssh = self.exe("ssh_err", SSH_ERR)
+        probed = os.path.join(self.d, "probed")
+        self.stop_after_segment(1, ("-g", "72"), delay=2, env={"FAKE_PROBED": probed})
+        self.assertTrue(os.path.exists(probed))
+        self.assert_entry(X, 2)
+
+    def test_broken_stdio_stop_with_twin(self):
+        self.ssh = self.exe("ssh_err", SSH_ERR)
+        self.twin_stop("q", {"FAKE_TWIN_SLEEP": "60"})
+        self.wait_for(self.twin_gone, timeout=3)
+        self.assert_fake_gone()
+        self.assert_worker_clean()
+
+    def test_broken_stdio_stop_during_replay(self):
+        self.job(X, "a")
+        entry = self.entry()
+        self.ssh = self.exe("ssh_slow_err", SSH_SLOW_ERR)
+        p = self.start(segments=-1, delay=0.05, name=Y, seed="b", inp=self.media())
+        self.wait_for(lambda: Y + ".ship" in self.files())
+        self.key(p, b"q\n")
+        self.assertEqual(p.wait(timeout=30), 0)
+        self.assert_fake_gone()
+        self.assert_worker_clean()
+        self.assertEqual(self.entry(), entry)
+
+    def test_broken_stdio_stop_after_replay_settles(self):
+        # A depth-2 hit stopped after its own segment 2: only settle can make the entry depth 3.
+        self.job(X, "a", segments=3, extra=("-g", "72"), env={"FAKE_SHORT_LAST": "1"})
+        self.assert_entry(X, 2)
+        self.ssh = self.exe("ssh_err", SSH_ERR)
+        p = self.start(segments=-1, delay=1.5, name=Y, seed="a", inp=self.media(), extra=("-g", "72"))
+        self.wait_for(lambda: Y + "2.mp4" in self.files())
+        self.key(p, b"q\n")
+        self.assertEqual(p.wait(timeout=30), 0)
+        self.assert_fake_gone()
+        self.assert_worker_clean()
+        self.assertNotIn(Y + "3.mp4", self.files())
+        self.assert_entry(Y, 3)
 
     def test_twin_bounded(self):
         p = self.twin_job(segments=-1, delay=0.15, twin_env={"FAKE_TWIN_SLEEP": "60", "FAKE_TWIN_NOTERM": "1"})

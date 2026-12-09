@@ -141,6 +141,10 @@ ship=0
 # playlist after the segments it lists, then "X status".
 IFS= read -r -d '' shipper <<'EOF'
 b=$1 o=$2 pl=$3; shift 3
+# Once the receiver is gone every write to the session fails, a shell message on stderr included:
+# with SIGPIPE ignored it fails with EPIPE instead of killing the shipper before its cleanup and
+# settle. Every record write checks its status. ffmpeg ignores SIGPIPE itself either way.
+trap '' PIPE
 case $b in /?*) ;; *) exit 1;; esac
 for x in "$b"/*; do
   case ${x##*/} in ''|*[!0-9]*) continue;; esac
@@ -158,8 +162,8 @@ rm -rf "$d" "$ic/.$$" "$ic/.$$c" && mkdir -p "$d/out" || exit 1
 trap 'trap "" TERM; rm -rf "$ic/.$$" "$ic/.$$c"; rm -rf "$d" 2>/dev/null || { sleep 1; rm -rf "$d"; }' EXIT
 # Stops the prefetch twin (README.md, "Prefetch twin") with a TERM, which timeout passes on (a
 # KILL would orphan its ffmpeg). Only while $tw is still a child of this shell: the twin is long
-# gone by the end of most jobs, and its pid may have been reused. 2>/dev/null first: after a stop
-# stderr is a broken pipe, and the shell's "cannot open" there would SIGPIPE it before cleanup.
+# gone by the end of most jobs, and its pid may have been reused. 2>/dev/null first: the shell's
+# "cannot open" for a vanished pid is noise on the session's stderr.
 unprefetch() {
   [ -n "$tw" ] && read -r qx 2>/dev/null <"/proc/$tw/stat" &&
     case $qx in "$tw ("*") "?" $$ "*) kill "$tw" 2>/dev/null;; esac
@@ -226,10 +230,8 @@ if [ -n "$init" ] && [ -n "$s0" ] && [ -z "$ss" ] && [ -n "$st" ] && [ -n "$in" 
       rm -f "$d/i" "$d/0" "$d/1"; continue
     fi
     touch -c "$ic/$key.$x"
-    trap '' PIPE
     put "$d/i" "$init" && put "$d/0" "$s0" && put "$d/1" "$s1" &&
       { [ $x = 2 ] || put "$d/2" "$s2"; } || exit 1
-    trap - PIPE
     hit=$x hk=$key.$x
     # A depth-2 hit keeps the key: its own segment 2, once whole, makes the entry depth 3.
     if [ $x = 3 ]; then key=; elif ! { mkdir -p "$ic/.$$" && ln "$ic/$hk/i" "$ic/$hk/0" \
@@ -303,7 +305,6 @@ exec 5<&0
 f=$!
 exec 5<&-
 (
-  trap '' PIPE
   set -f
   IFS='
 '
@@ -363,9 +364,7 @@ wait $f
 r=$? f=
 unprefetch
 echo $r >"$d/done"
-# A failed sweep means the receiver is gone: a stop, as is SIGPIPE on the trailer, which would
-# otherwise skip settle and the cleanup.
-trap '' PIPE
+# A failed sweep means the receiver is gone: a stop, so no trailer.
 wait $s && printf 'FFSHIP X %s\n' $r
 settle
 EOF

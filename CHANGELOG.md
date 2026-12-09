@@ -19,3 +19,5 @@ when tagging.
   dependency of one source with the first of the next.
 - With the worker unreachable or lacking `FFMPEG_SSH_REMOTE`, hardware ffmpeg calls fail at once
   instead of running locally; software calls still fall back (ADR 0006).
+- The shipper ignores SIGPIPE throughout: a stop that broke the session's stdout and stderr no
+  longer kills it before its cleanup and the init cache's settle.
