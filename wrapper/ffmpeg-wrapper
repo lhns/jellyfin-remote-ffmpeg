@@ -10,6 +10,7 @@ remote=${FFMPEG_SSH_REMOTE:-/usr/lib/jellyfin-ffmpeg}
 localdir=${FFMPEG_SSH_LOCAL:-/usr/lib/jellyfin-ffmpeg}
 tmpdir=${FFMPEG_SSH_TMPDIR:-/cache/transcodes/tmp}
 shipdir=${FFMPEG_SSH_SHIPDIR:-/var/cache/ffmpeg-ship}   # on the worker
+announce=${FFMPEG_SSH_ANNOUNCE:-}                       # 1: N+1 links (README.md)
 ssh=${FFMPEG_SSH_BIN:-/opt/ssh-ffmpeg/bin/ssh}
 
 # Jellyfin's TMPDIR points here too; a missing transcode tmpdir fails the transcode instead of
@@ -309,16 +310,26 @@ EOF
 # Jellyfin side: this process is the one Jellyfin holds and the only writer into the transcode
 # dir, so nothing writes after Kill(); the worker ends through feed. Each file is written under a
 # name Jellyfin's listings ignore and renamed into place.
+# $mark: once N is in place, N+1 links to it (README.md, "N+1 links"). A stray link is a 404, an
+# empty file would be a 0-byte segment. Only links to $mark are removed, never a file.
 IFS= read -r -d '' receiver <<'EOF'
 use strict;
-my ($dir, $base, @ssh) = @ARGV;
+my ($dir, $base, $mark, @ssh) = @ARGV;
 my $tmp = "$dir/$base.ship";
-sub done { unlink $tmp; exit $_[0] }
+my $link;
+sub unlink_ours { unlink $_[0] if defined $_[0] && (readlink($_[0]) // '') eq $mark }
+sub done { unlink $tmp; unlink_ours($link) if $mark; exit $_[0] }
 sub fail { print STDERR "ffmpeg-wrapper: @_\n"; done(1) }
 $SIG{$_} = sub { done(143) } for qw(TERM INT HUP);
 my $pid;
 # Jellyfin's q (from keys): stop now. Ending ssh closes the session, and the worker kills ffmpeg.
 $SIG{USR1} = sub { kill 'TERM', $pid if $pid; done(0) };
+if ($mark && opendir(my $dh, $dir)) {                    # a SIGKILLed job's, at this name
+  for (grep { index($_, $base) == 0 } readdir $dh) {
+    my $l = readlink("$dir/$_") // next;
+    unlink "$dir/$_" if $l =~ m{^/dev/null/ffmpeg-wrapper-};
+  }
+}
 pipe(my $r, my $w) or fail("pipe: $!");
 $pid = fork() // fail("fork: $!");
 if (!$pid) { open(STDOUT, ">&", $w) or die "$!\n"; exec(@ssh) or die "$ssh[0]: $!\n" }
@@ -335,6 +346,11 @@ while (defined(my $h = <$r>)) {
     }
     close $o or fail("$tmp: $!");
     rename($tmp, "$dir/$name") or fail("$name: $!");
+    if ($mark && $name =~ /^\Q$base\E(\d+)(\.[^.]+)\z/) {
+      unlink_ours($link);                                 # still a link only if N was skipped
+      $link = "$dir/$base" . ($1 + 1) . $2;
+      symlink($mark, $link);                              # never replaces anything
+    }
   }
   else { fail("bad record from the worker") }
 }
@@ -357,7 +373,11 @@ qadd rcmd "TMPDIR=$tmpdir" "$remote/$self" "$@"
 # Keeps ssh's stdin open exactly as long as $$ (after exec: ssh or the receiver) lives, so the
 # relay sees EOF only when the client dies, not when a caller closes stdin early (Jellyfin's "?q"
 # key check) or never had one. <&0: a background job's stdin is /dev/null otherwise.
-feed() { $reader <&0 & while kill -0 $$ 2>/dev/null; do sleep 1; done; kill $! 2>/dev/null; }
+# A SIGKILLed receiver cannot remove its N+1 link; this survivor does.
+feed() {
+  $reader <&0 & while kill -0 $$ 2>/dev/null; do sleep 1; done; kill $! 2>/dev/null
+  [ -z "$mark" ] || find "$pdir" -maxdepth 1 -name "$pbase*" -lname "$mark" -delete
+}
 reader="cat"
 # A shipping job's q (Jellyfin's stop) also tells the receiver to quit without the tail. q still
 # goes to ffmpeg: before perl handles USR1 (ignored until then), the job ends as before.
@@ -365,9 +385,11 @@ keys() { while IFS= read -r -n1 -d '' c; do printf %s "$c"; [ "$c" = q ] && kill
 
 # exec: Jellyfin's Kill() must hit ssh (or the receiver) itself.
 cmd=("$ssh" "${sshopts[@]}" "$target" "$rcmd")
+mark=
 if [ "$ship" = 1 ]; then
-  base=${pl##*/}
-  cmd=(perl -e "$receiver" -- "${pl%/*}" "${base%.m3u8}" "${cmd[@]}")
+  pdir=${pl%/*} pbase=${pl##*/} pbase=${pbase%.m3u8}
+  [ "$announce" = 1 ] && mark=/dev/null/ffmpeg-wrapper-$$-$EPOCHREALTIME
+  cmd=(perl -e "$receiver" -- "$pdir" "$pbase" "$mark" "${cmd[@]}")
   reader=keys
   trap '' USR1
 fi
