@@ -10,7 +10,6 @@ remote=${FFMPEG_SSH_REMOTE:-/usr/lib/jellyfin-ffmpeg}
 localdir=${FFMPEG_SSH_LOCAL:-/usr/lib/jellyfin-ffmpeg}
 tmpdir=${FFMPEG_SSH_TMPDIR:-/cache/transcodes/tmp}
 shipdir=${FFMPEG_SSH_SHIPDIR:-/var/cache/ffmpeg-ship}   # on the worker
-announce=${FFMPEG_SSH_ANNOUNCE:-}                       # 1: N+1 links (README.md)
 ssh=${FFMPEG_SSH_BIN:-/opt/ssh-ffmpeg/bin/ssh}
 
 # Jellyfin's TMPDIR points here too; a missing transcode tmpdir fails the transcode instead of
@@ -318,13 +317,13 @@ my ($dir, $base, $mark, @ssh) = @ARGV;
 my $tmp = "$dir/$base.ship";
 my $link;
 sub unlink_ours { unlink $_[0] if defined $_[0] && (readlink($_[0]) // '') eq $mark }
-sub done { unlink $tmp; unlink_ours($link) if $mark; exit $_[0] }
+sub done { unlink $tmp; unlink_ours($link); exit $_[0] }
 sub fail { print STDERR "ffmpeg-wrapper: @_\n"; done(1) }
 $SIG{$_} = sub { done(143) } for qw(TERM INT HUP);
 my $pid;
 # Jellyfin's q (from keys): stop now. Ending ssh closes the session, and the worker kills ffmpeg.
 $SIG{USR1} = sub { kill 'TERM', $pid if $pid; done(0) };
-if ($mark && opendir(my $dh, $dir)) {                    # a SIGKILLed job's, at this name
+if (opendir(my $dh, $dir)) {                             # a SIGKILLed job's, at this name
   for (grep { index($_, $base) == 0 } readdir $dh) {
     my $l = readlink("$dir/$_") // next;
     unlink "$dir/$_" if $l =~ m{^/dev/null/ffmpeg-wrapper-};
@@ -346,7 +345,7 @@ while (defined(my $h = <$r>)) {
     }
     close $o or fail("$tmp: $!");
     rename($tmp, "$dir/$name") or fail("$name: $!");
-    if ($mark && $name =~ /^\Q$base\E(\d+)(\.[^.]+)\z/) {
+    if ($name =~ /^\Q$base\E(\d+)(\.[^.]+)\z/) {
       unlink_ours($link);                                 # still a link only if N was skipped
       $link = "$dir/$base" . ($1 + 1) . $2;
       symlink($mark, $link);                              # never replaces anything
@@ -388,7 +387,7 @@ cmd=("$ssh" "${sshopts[@]}" "$target" "$rcmd")
 mark=
 if [ "$ship" = 1 ]; then
   pdir=${pl%/*} pbase=${pl##*/} pbase=${pbase%.m3u8}
-  [ "$announce" = 1 ] && mark=/dev/null/ffmpeg-wrapper-$$-$EPOCHREALTIME
+  mark=/dev/null/ffmpeg-wrapper-$$-$EPOCHREALTIME
   cmd=(perl -e "$receiver" -- "$pdir" "$pbase" "$mark" "${cmd[@]}")
   reader=keys
   trap '' USR1

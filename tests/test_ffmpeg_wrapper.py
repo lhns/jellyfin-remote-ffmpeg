@@ -767,8 +767,7 @@ class Shipping(unittest.TestCase):
         self.assert_worker_clean()
         self.assertEqual(self.entry(), entry)
 
-    # N+1 links (FFMPEG_SSH_ANNOUNCE=1, README.md "N+1 links").
-    ON = {"FFMPEG_SSH_ANNOUNCE": "1"}
+    # N+1 links (README.md, "N+1 links"): every shipping job makes them.
 
     def links(self):
         return sorted(f for f in os.listdir(self.t) if os.path.islink(os.path.join(self.t, f)))
@@ -809,14 +808,9 @@ class Shipping(unittest.TestCase):
             return seen
         return done
 
-    def test_announce_off_by_default(self):
-        done = self.sampler()
-        self.assertEqual(self.start(segments=5, delay=0.1).wait(timeout=60), 0)
-        self.assertEqual([ln for ln, _ in done() if ln], [])
-
     def play_to_end(self, fmp4, ext):
         done = self.sampler()
-        p = self.start(segments=6, delay=0.15, fmp4=fmp4, env=dict(self.ON, FAKE_SHORT_LAST="1"))
+        p = self.start(segments=6, delay=0.15, fmp4=fmp4, env={"FAKE_SHORT_LAST": "1"})
         self.assertEqual(p.wait(timeout=60), 0)
         # End of file: the last segment has no successor, and no link outlives the PID.
         self.assertEqual(self.links(), [])
@@ -836,21 +830,21 @@ class Shipping(unittest.TestCase):
         self.assertEqual(self.files(), sorted(os.listdir(self.copy)))
         self.assert_shipped_as_written()
 
-    def test_announce_play_to_end_fmp4(self):
+    def test_links_play_to_end_fmp4(self):
         self.play_to_end(True, "mp4")
 
-    def test_announce_play_to_end_ts(self):
+    def test_links_play_to_end_ts(self):
         self.play_to_end(False, "ts")
 
-    def test_announce_skipped_number_leaves_no_stray_link(self):
+    def test_links_skipped_number_leaves_no_stray_link(self):
         done = self.sampler()
-        self.assertEqual(self.start(segments=4, delay=0.15, env=dict(self.ON, FAKE_STEP="2")).wait(timeout=60), 0)
+        self.assertEqual(self.start(segments=4, delay=0.15, env={"FAKE_STEP": "2"}).wait(timeout=60), 0)
         self.assertEqual(self.links(), [])
         for ln, _ in done():
             self.assertLessEqual(len(ln), 1, ln)
 
     def linked_job(self):
-        p = self.start(segments=-1, delay=0.15, env=self.ON)
+        p = self.start(segments=-1, delay=0.15)
         self.wait_for(lambda: len(self.segments()) >= 3 and self.links())
         return p
 
@@ -868,19 +862,19 @@ class Shipping(unittest.TestCase):
         self.assertEqual(self.links(), [])  # gone before the PID Jellyfin holds exits
         self.assert_fake_gone()
 
-    def test_announce_q(self):
+    def test_links_q(self):
         self.announce_stop("q")
 
-    def test_announce_term(self):
+    def test_links_term(self):
         self.announce_stop("term")
 
-    def test_announce_ffmpeg_killed(self):
+    def test_links_ffmpeg_killed(self):
         self.announce_stop("ffmpeg")
 
-    def test_announce_worker_lost(self):
+    def test_links_worker_lost(self):
         self.announce_stop("worker")
 
-    def test_announce_receiver_sigkill(self):
+    def test_links_receiver_sigkill(self):
         # The link outlives a SIGKILLed receiver (a 404 meanwhile); the wrapper's feed removes it.
         p = self.linked_job()
         os.kill(p.pid, signal.SIGKILL)
@@ -892,43 +886,43 @@ class Shipping(unittest.TestCase):
         self.assertEqual(self.snap(), before)
         self.assert_shipped_as_written()
 
-    def test_announce_never_replaces_or_removes_a_real_file(self):
+    def test_links_never_replaces_or_removes_a_real_file(self):
         # A restart below an old job's segments: x3 is real and stays.
         with open(os.path.join(self.t, "x3.mp4"), "wb") as f:
             f.write(b"old job")
-        self.assertEqual(self.start(segments=3, delay=0.1, env=self.ON).wait(timeout=60), 0)
+        self.assertEqual(self.start(segments=3, delay=0.1).wait(timeout=60), 0)
         time.sleep(1.5)
         self.assertFalse(os.path.islink(os.path.join(self.t, "x3.mp4")))
         self.assertEqual(self.content(self.t, "x3.mp4"), b"old job")
         self.assertEqual(self.links(), [])
 
-    def test_announce_restart_same_name(self):
+    def test_links_restart_same_name(self):
         # Stale links at this name: a SIGKILLed job's form goes, a foreign link stays.
         os.symlink("/dev/null/ffmpeg-wrapper-1-2.3", os.path.join(self.t, "x50.mp4"))
         os.symlink("/elsewhere", os.path.join(self.t, "x60.mp4"))
         os.symlink("/dev/null/ffmpeg-wrapper-1-2.3", os.path.join(self.t, "y7.mp4"))
-        p = self.start(segments=2, delay=0.3, start=100, env=self.ON)
+        p = self.start(segments=2, delay=0.3, start=100)
         self.wait_for(lambda: not os.path.lexists(os.path.join(self.t, "x50.mp4")), timeout=10)
         self.assertEqual(p.wait(timeout=60), 0)
         self.assertEqual(self.links(), ["x60.mp4", "y7.mp4"])
 
-    def test_announce_restart_at_the_linked_index(self):
+    def test_links_restart_at_the_linked_index(self):
         # A stop with N+1 linked, then a new job starting at N+1: its real segment replaces any link.
         a = self.linked_job()
         os.kill(a.pid, signal.SIGKILL)
         a.wait(timeout=30)
         k = int(self.links()[0][1:-4]) if self.links() else len(self.segments())
-        b = self.start(segments=2, delay=0.05, start=k, seed="b", env=self.ON)
+        b = self.start(segments=2, delay=0.05, start=k, seed="b")
         self.assertEqual(b.wait(timeout=60), 0)
         self.wait_for(lambda: not self.links(), timeout=4)
         n = "x%d.mp4" % k
         self.assertFalse(os.path.islink(os.path.join(self.t, n)))
         self.assertEqual(self.content(self.t, n), self.content(self.copy, n))
 
-    def test_announce_replay(self):
-        self.job(X, "a", env=self.ON)
+    def test_links_replay(self):
+        self.job(X, "a")
         done = self.sampler()
-        self.job(Y, "b", env=self.ON)
+        self.job(Y, "b")
         self.assertTrue(self.replayed())
         self.assertEqual(self.links(), [])
         self.assertIn(Y + "3.mp4", [f for ln, _ in done() for f in ln])  # after the replayed 2
