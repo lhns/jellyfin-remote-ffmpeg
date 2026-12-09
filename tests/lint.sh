@@ -1,9 +1,12 @@
 #!/bin/bash
 # tests/lint.sh: shellcheck on every script and on the relay and shipper inside the wrapper (plus
-# dash -n: they run on the worker's dash), perl -c on the receiver. Needs shellcheck, dash, perl.
+# dash -n: they run on the worker's dash), perl -c on the receiver, a Python parse.
+# Needs shellcheck, dash, perl, python3.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-shellcheck wrapper/ffmpeg-wrapper wrapper/ssh-launcher worker/*.sh worker/ffmpeg-shim tests/*.sh tests/e2e/run.sh
+shellcheck wrapper/ffmpeg-wrapper wrapper/ssh-launcher worker/*.sh worker/ffmpeg-shim tests/*.sh tests/e2e/run.sh \
+  tests/fakes/ffprobe
+python3 -c 'import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' tests/fakes/ffmpeg tests/*.py tests/e2e/*.py
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 # The wrapper's own assignments, evaluated alone: a changed delimiter leaves a file empty.

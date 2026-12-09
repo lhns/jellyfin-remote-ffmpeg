@@ -204,9 +204,9 @@ reason for the decision named.
 
 ## Development
 
-- `tests/test_ffmpeg_wrapper.py`: the wrapper against stubs (ssh that runs the remote command
-  locally, a fake ffmpeg that writes like ffmpeg's HLS muxer). Runs in each listed Jellyfin image:
-  `tests/run-unit.sh <image>`.
+- `tests/test_*.py`: the wrapper against stubs (ssh that runs the remote command locally, the
+  fake ffmpeg and ffprobe in `tests/fakes/`, which write like ffmpeg's HLS muxer). Runs in each
+  listed Jellyfin image: `tests/run-unit.sh <image>`.
 - `tests/smoke.sh`: both images built, the wrapper image mounted into each listed Jellyfin image.
 - `tests/e2e/run.sh`: a real Jellyfin, the wrapper image, the worker image and a generated movie;
   playback through the API.
