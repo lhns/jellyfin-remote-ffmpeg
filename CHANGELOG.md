@@ -10,4 +10,8 @@ when tagging.
   10.11.11 (`jellyfin.pgsql` fork) and 12.4).
 - The ssh launcher runs ssh on its own loader instead of the Jellyfin image's.
 - Removed the init cache's cleanup of its first on-disk layout.
+- N+1 links: once segment N is in place, N+1 is a dangling link so Jellyfin serves N at once.
+  Always on; there is no `FFMPEG_SSH_ANNOUNCE`.
+- Prefetch twin for seeking jobs, ported from its upstream pull request while that was still
+  open; to be re-ported if it changes before it merges there.
 - `FFMPEG_SSH_KEY` defaults to `/opt/ssh-ffmpeg-key/id`, outside the wrapper image's mount.

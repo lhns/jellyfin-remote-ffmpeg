@@ -94,6 +94,41 @@ file it still holds dirty.
 - **Budget**: the relay KILLs 5 s after its TERM; everything the shipper does on a stop (the init
   cache's checks, cleanup) must fit in that.
 
+## N+1 links
+
+Jellyfin serves segment N only once a file named N+1 exists, which costs one segment's encode on
+every start and seek. Here a final name already means complete, so once N is in place the
+receiver links N+1 to `/dev/null/ffmpeg-wrapper-<pid>-<time>`, a path that cannot exist, and
+ffmpeg's real N+1 is renamed over it ([ADR 0012](docs/adr/0012-n-plus-1-links.md)).
+
+- Jellyfin's `File.Exists` is true for the dangling link, so it serves N. Serving the link itself
+  is a 404 on Jellyfin 12.4 and 10.11, never an empty segment (an empty file would be a 200 with
+  0 bytes).
+- **Cleanup**: the receiver removes its link on every exit it sees, the wrapper's stdin feeder
+  after a SIGKILL (within ~1 s), and the next job at that name any stale one. Only links to that
+  job's own target are removed, never a file.
+- Until then a request for that segment gets a 404 instead of a restart there.
+
+## Prefetch twin
+
+A shipping job that seeks (`-ss` before `-i`) into a regular file also starts, alongside ffmpeg, a
+demux-only ffmpeg over the same input: `-c copy -t <2 × hls_time + 1> -f null -`. It reads the
+first segments' bytes while the main job is still initialising the GPU, so the main job's reads
+hit the page cache ([ADR 0013](docs/adr/0013-prefetch-twin.md)).
+
+- **Arguments**: an allowlist from the main job's input side (`-ss`, `-analyzeduration`,
+  `-probesize`, input `-f`, the first `-i`) and its positive `-map 0:…`. Hardware options are never
+  copied, since `-init_hw_device` alone starts CUDA. Anything unexpected (a filter-output map, no
+  input-0 map, a non-file input, a fractional `-hls_time`) starts no twin.
+- **Only the job's own streams**: with `-map 0`, a mapped subtitle stream that never reaches `-t`
+  keeps ffmpeg reading to its wall bound.
+- **Bounds**: `timeout --foreground -s KILL 10`. `--foreground` keeps it in the session's process
+  group, which the relay kills. When ffmpeg ends, and in the shipper's stop trap, it gets a TERM,
+  which `timeout` passes on (a KILL to `timeout` would orphan its ffmpeg), if its pid is still a
+  child of the shipper. Its exit status is ignored, and stdin, stdout and stderr are `/dev/null`:
+  stdout is the FFSHIP stream.
+- Not for position-0 jobs (unmeasured; init-cache hits are all position 0) or the local fallback.
+
 ## Init cache
 
 An fMP4 client asks for the init file (`<playlist>-1.mp4`) first, and Jellyfin answers with a job
@@ -139,6 +174,15 @@ reason for the decision named.
 - **Init cache** ([0008](docs/adr/0008-init-replay-cache.md)): a resume reached READY in 5.7 s on a
   hit against 8.4 s on a miss. Jellyfin serves the init of a position-0 job only once segment 1
   exists, 5.8 s after the request without the cache.
+- **N+1 links** ([0012](docs/adr/0012-n-plus-1-links.md)): with ffmpeg held, segment N was served
+  0.06–0.43 s after it was in place with the link, and waited for N+1 without it (Jellyfin 12.4
+  and 10.11, local test).
+- **Prefetch twin** ([0013](docs/adr/0013-prefetch-twin.md)): on 4K remuxes on spinning disks,
+  segment 1 came about 1 s earlier (median of 8 against 8, p≈0.05), for about 40–90 MB of extra
+  reads per start, most of which the main job then reads from the page cache. Segment 1 is the
+  measure because Jellyfin serves segment 0 once segment 1 exists; segment 0 alone gained 0.14 s.
+  A mapped subtitle stream with `-map 0` kept a twin reading 722 MB in 15 s, hence the own-streams
+  rule.
 - **Keepalives**: a worker lost without a TCP close ends its calls in about 40 s, not at the
   ~15 min TCP timeout.
 - **Throughput**: every playback byte passes through the one ControlMaster connection, about

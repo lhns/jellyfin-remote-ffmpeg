@@ -185,3 +185,5 @@ before. Expected conflicts: comments the documentation fixes rewrote next to a h
 two patches both append at the end of the same class (keep both).
 
 A ported feature brings its README section and an ADR when it decides something hard to reverse.
+Ported so far: the N+1 links (made always on here, ADR 0012) and the prefetch twin (ADR 0013),
+the latter from its pull request before it merged; a later change there is ported the same way.

@@ -20,3 +20,5 @@ stand.
 | [0009](0009-one-worker-image-with-every-jellyfin-ffmpeg.md) | One worker image carries every needed Jellyfin ffmpeg | Accepted |
 | [0010](0010-wrapper-ships-as-an-image.md) | The wrapper ships as an image, with its own ssh | Accepted |
 | [0011](0011-worker-side-scripts-travel-with-each-call.md) | The worker-side scripts travel with each call | Accepted |
+| [0012](0012-n-plus-1-links.md) | Segment N+1 is announced with a dangling link, always | Accepted |
+| [0013](0013-prefetch-twin.md) | A seeking job prefetches its input with a demux-only twin | Accepted |
