@@ -2,6 +2,7 @@
 # tests/e2e/run.sh <jellyfin image> <wrapper image> <worker image>
 # A real Jellyfin whose ffmpeg is the wrapper, a worker container, postgres, and an HLS client.
 # Needs only the docker CLI: no host bind mounts, no published ports. Logs go to $OUT (default ./e2e-out).
+# shellcheck disable=SC2016  # wexec and wait_worker scripts expand in the worker
 set -uo pipefail
 export MSYS_NO_PATHCONV=1
 jf=$1 wrapper=$2 worker=$3
@@ -14,6 +15,7 @@ work=$(mktemp -d)
 mkdir -p "$OUT"
 failed=0
 
+# shellcheck disable=SC2329  # the EXIT trap
 cleanup() {
   docker rm -f -v "$p-jf" "$p-worker" "$p-pg" >/dev/null 2>&1
   docker volume rm "$p-media" "$p-transcodes" >/dev/null 2>&1
@@ -30,10 +32,11 @@ collect() {
 }
 pass() { echo "PASS  $1"; }
 fail() { echo "FAIL  $1"; failed=1; }
-client() { docker run --rm -i --network "$net" "$PY" python -I - "http://$p-jf:8096" "$@" <"$here/client.py"; }
-# check <case name> <start> <steps>; the client's REQ lines go to $work/<case name>.txt
+# py <script> [args]: runs tests/e2e/<script> against Jellyfin.
+py() { docker run --rm -i --network "$net" "$PY" python -I - "http://$p-jf:8096" "${@:2}" <"$here/$1"; }
+# play <case name> <start> <steps>; the client's REQ lines go to $work/<case name>.txt
 play() {
-  client "$2" "$3" >"$work/$1.txt" 2>"$work/$1.err"
+  py client.py "$2" "$3" >"$work/$1.txt" 2>"$work/$1.err"
   local rc=$?
   cat "$work/$1.txt" "$work/$1.err" >>"$OUT/client.log"
   return $rc
@@ -53,7 +56,8 @@ ver=$(docker run --rm --entrypoint sh "$jf" -c \
 echo "== $jf  ffmpeg $ver"
 
 docker network create "$net" >/dev/null || die network
-docker volume create "$p-media" >/dev/null && docker volume create "$p-transcodes" >/dev/null || die volumes
+docker volume create "$p-media" >/dev/null || die volumes
+docker volume create "$p-transcodes" >/dev/null || die volumes
 
 # Key pair, made by the worker image's ssh-keygen.
 docker run --rm --entrypoint sh "$worker" -c 'ssh-keygen -q -t ed25519 -N "" -f /tmp/id && tar -c -C /tmp id id.pub' | tar -x -m -C "$work" || die keygen
@@ -75,16 +79,15 @@ mkdir -p "/media/movies/Test (2020)" && cd "/media/movies/Test (2020)" &&
 docker run -d --name "$p-pg" --network "$net" -e POSTGRES_PASSWORD=e2e -e POSTGRES_USER=jf -e POSTGRES_DB=jellyfin "$PG" >/dev/null || die postgres
 docker run -d --name "$p-worker" --network "$net" -v "$p-media:/media:ro" -v "$p-transcodes:/cache/transcodes" "$p-worker-img" >/dev/null || die worker
 docker run -d --name "$p-jf" --network "$net" -v "$p-media:/media:ro" -v "$p-transcodes:/cache/transcodes" \
-  -e JELLYFIN_FFMPEG=/opt/ssh-ffmpeg/bin/ffmpeg -e TMPDIR=/cache/transcodes/tmp -e FFMPEG_SSH_TMPDIR=/cache/transcodes/tmp \
-  -e FFMPEG_SSH_WORKER="$p-worker:22" -e FFMPEG_SSH_USER=root -e FFMPEG_SSH_KEY=/opt/ssh-ffmpeg-key/id \
-  -e FFMPEG_SSH_REMOTE="/usr/lib/jellyfin-ffmpeg-$ver" -e FFMPEG_SSH_LOCAL=/usr/lib/jellyfin-ffmpeg \
+  -e JELLYFIN_FFMPEG=/opt/ssh-ffmpeg/bin/ffmpeg -e TMPDIR=/cache/transcodes/tmp \
+  -e FFMPEG_SSH_WORKER="$p-worker:22" -e FFMPEG_SSH_REMOTE="/usr/lib/jellyfin-ffmpeg-$ver" \
   -e POSTGRES_HOST="$p-pg" -e POSTGRES_PORT=5432 -e POSTGRES_DB=jellyfin -e POSTGRES_USER=jf -e POSTGRES_PASSWORD=e2e \
   "$p-jf-img" >/dev/null || die jellyfin
 
 # The wrapper silently falls back to the local ffmpeg while sshd is down, so wait for it.
 for _ in $(seq 1 60); do grep -q 'Server listening' <<<"$(docker logs "$p-worker" 2>&1)" && break; sleep 1; done
 for _ in $(seq 1 60); do docker exec "$p-pg" pg_isready -U jf >/dev/null 2>&1 && break; sleep 1; done
-docker run --rm -i --network "$net" "$PY" python -I - "http://$p-jf:8096" <"$here/setup.py" || die "jellyfin setup"
+py setup.py || die "jellyfin setup"
 
 # a. start at 0, then nothing is left on the worker
 if play a 0 i,s0,s1,s2; then pass "a: start at 0: init + segments 0..2 are 200"; else fail "a: start at 0 (see $OUT/client.log)"; fi

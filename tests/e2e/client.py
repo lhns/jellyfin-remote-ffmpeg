@@ -5,7 +5,6 @@ import hashlib
 import http.client
 import json
 import sys
-import time
 import urllib.parse
 import uuid
 

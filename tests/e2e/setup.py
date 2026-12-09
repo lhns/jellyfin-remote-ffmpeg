@@ -31,7 +31,6 @@ for _ in range(180):
     time.sleep(2)
 else:
     sys.exit("jellyfin did not come up")
-_, pub = rq("GET", "/System/Info/Public")
 print("jellyfin", pub.get("Version"))
 if not pub.get("StartupWizardCompleted"):
     rq("POST", "/Startup/Configuration", {"UICulture": "en-US", "MetadataCountryCode": "US", "PreferredMetadataLanguage": "en"})
