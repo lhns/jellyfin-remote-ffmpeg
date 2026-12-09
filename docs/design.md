@@ -21,6 +21,7 @@ worker/
 tests/
   test_ffmpeg_wrapper.py   unit tests of the wrapper against stubs
   run-unit.sh              runs them inside a given Jellyfin image
+  sources.sh               the source Jellyfin images, from worker/Containerfile
   smoke.sh                 checks of both built images
   e2e/                     real Jellyfin + wrapper image + worker image, playback over the API
 .github/workflows/   ci.yml, release.yml
@@ -72,12 +73,14 @@ GitHub Actions, `.github/workflows/ci.yml`, on every pull request, every push to
 hand.
 
 - **Runner**: `runs-on` is the repository variable `CI_RUNNER` (a self-hosted ARC scale set whose
-  pods get Docker from rootless Podman), else `ubuntu-latest`. **Pull requests from forks always run on
-  `ubuntu-latest`**: the repo is public, and a fork's code must not run on the owner's runners.
+  pods get Docker from rootless Podman), else `ubuntu-latest`. **Pull requests from forks always
+  run on `ubuntu-latest`**: the repo is public, and a fork's code must not run on the owner's
+  runners.
   The repository setting "require approval for all outside collaborators" stays on as well.
-- **Podman's Docker API** means Buildah builds (`DOCKER_BUILDKIT=0`): Containerfiles use no
-  heredocs and no `RUN --mount`, and the tests use no host bind mounts or host networking. The
-  same commands run on `ubuntu-latest`'s Docker.
+- **Podman's Docker API** means Buildah builds (the runner image exports `DOCKER_BUILDKIT=0`):
+  Containerfiles use no BuildKit-only syntax (heredocs, `RUN --mount`, `COPY --chmod`), and the
+  tests use no host bind mounts or host networking. The same commands run on `ubuntu-latest`'s
+  Docker, with BuildKit.
 - **Jobs**:
   - `sources`: the source Jellyfin images, read from `worker/Containerfile`, as the matrix of
     the other jobs.

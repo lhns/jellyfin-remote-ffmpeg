@@ -9,9 +9,6 @@ on:
 permissions:
   contents: read
 
-env:
-  # The self-hosted runner's Docker is rootless Podman: no BuildKit.
-  DOCKER_BUILDKIT: "0"
 
 jobs:
   sources:
@@ -47,6 +44,7 @@ jobs:
   e2e:
     needs: [sources, images]
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:

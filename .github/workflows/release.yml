@@ -11,8 +11,6 @@ permissions:
   contents: write
   packages: write
 
-env:
-  DOCKER_BUILDKIT: "0"
 
 jobs:
   release:

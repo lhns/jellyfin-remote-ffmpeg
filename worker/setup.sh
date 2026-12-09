@@ -18,7 +18,8 @@ set +f
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get satisfy -y --no-install-recommends "$@"
-apt-get install -y --no-install-recommends openssh-server
+# shellcheck disable=SC2046  # one package per word
+apt-get install -y --no-install-recommends openssh-server $(sort -u "$share"/fonts/*)
 rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_*
 mkdir -p /var/cache/ffmpeg-ship
 

@@ -61,7 +61,7 @@ mkdir "$work/w" "$work/j"
 cp "$work/id.pub" "$work/w/authorized_keys"
 cp "$work/id" "$work/j/id"
 printf 'FROM %s\nCOPY authorized_keys /etc/ssh-authorized/authorized_keys\n' "$worker" >"$work/w/Dockerfile"
-printf 'FROM %s\nCOPY --from=%s / /opt/ssh-ffmpeg/\nCOPY --chmod=0400 id /opt/ssh-ffmpeg-key/id\n' "$jf" "$wrapper" >"$work/j/Dockerfile"
+printf 'FROM %s\nCOPY --from=%s / /opt/ssh-ffmpeg/\nCOPY id /opt/ssh-ffmpeg-key/id\nRUN chmod 0400 /opt/ssh-ffmpeg-key/id\n' "$jf" "$wrapper" >"$work/j/Dockerfile"
 tar -C "$work/w" -c . | docker build -q -t "$p-worker-img" - >/dev/null || die "worker image"
 tar -C "$work/j" -c . | docker build -q -t "$p-jf-img" - >/dev/null || die "jellyfin image"
 

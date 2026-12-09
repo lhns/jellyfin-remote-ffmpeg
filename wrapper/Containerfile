@@ -3,10 +3,11 @@ FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af6
 RUN apt-get update \
  && apt-get install -y --no-install-recommends openssh-client \
  && rm -rf /var/lib/apt/lists/*
-COPY --chmod=0755 ffmpeg-wrapper /out/bin/ffmpeg
-COPY --chmod=0755 ssh-launcher /out/bin/ssh
+COPY ffmpeg-wrapper /out/bin/ffmpeg
+COPY ssh-launcher /out/bin/ssh
 # The ssh closure incl. the loader; cp -L turns the symlinked sonames into regular files.
-RUN mkdir -p /out/lib /out/libexec \
+RUN chmod 0755 /out/bin/ffmpeg /out/bin/ssh \
+ && mkdir -p /out/lib /out/libexec \
  && ln -s ffmpeg /out/bin/ffprobe \
  && cp -L /usr/bin/ssh /out/libexec/ssh \
  && ldd /usr/bin/ssh | grep -o '/[^ ]*' | xargs cp -L -t /out/lib \
