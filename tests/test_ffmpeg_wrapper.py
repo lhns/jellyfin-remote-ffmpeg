@@ -535,13 +535,6 @@ class Shipping(unittest.TestCase):
         self.assertTrue(self.replayed())
         self.assertEqual(self.entries(), [])
 
-    def test_first_layout_removed(self):
-        old = os.path.join(self.ship, "init")
-        for e in ("ab" * 32, ".12345"):
-            os.makedirs(os.path.join(old, e))
-        self.job(X, "a")
-        self.assertEqual(os.listdir(old), ["v2"])
-
     def test_no_entry_for_cut_segment_1(self):
         # q while segment 1 is written: ffmpeg renames the cut segment into place; no entry.
         self.stop_after_segment(0, delay=0.6, env={"FAKE_TRUNC": "1"})

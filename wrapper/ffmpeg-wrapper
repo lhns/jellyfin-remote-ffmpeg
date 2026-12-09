@@ -121,9 +121,6 @@ for x in "$b"/*; do
   case ${x##*/} in ''|*[!0-9]*) continue;; esac
   kill -0 "${x##*/}" 2>/dev/null || rm -rf "$x"
 done
-for x in "$b"/init/* "$b"/init/.[0-9]*; do              # the cache's first layout
-  [ "$x" = "$b/init/v2" ] || rm -rf "$x"
-done
 for x in "$b"/init/v2/.[0-9]*; do
   [ -e "$x" ] || continue
   x=${x##*/.}
