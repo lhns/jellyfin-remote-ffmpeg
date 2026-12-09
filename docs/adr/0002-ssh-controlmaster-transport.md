@@ -1,7 +1,7 @@
 # 0002 — SSH with a shared ControlMaster is the transport
 
 - Status: Accepted
-- Date: 2026-12-09, recorded 2026-12-09 (taken before this repo existed)
+- Date: 2026-12-09
 
 ## Context
 

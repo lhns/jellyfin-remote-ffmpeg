@@ -14,3 +14,6 @@ when tagging.
   Always on; there is no `FFMPEG_SSH_ANNOUNCE`.
 - Prefetch twin for seeking jobs (ADR 0013), identical to the version merged upstream.
 - `FFMPEG_SSH_KEY` defaults to `/opt/ssh-ffmpeg-key/id`, outside the wrapper image's mount.
+- The Jellyfin image needs bash 5.0 or later, not 4.3: the wrapper uses `$EPOCHREALTIME`.
+- The worker image installs every source's full `Depends`: joining them fused the last
+  dependency of one source with the first of the next.

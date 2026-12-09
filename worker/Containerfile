@@ -8,12 +8,12 @@ ARG JELLYFIN_PGSQL_10=ghcr.io/jpvenson/jellyfin.pgsql:10.11.11-1@sha256:ead82a99
 FROM ${JELLYFIN_12} AS src-12
 ARG JELLYFIN_12
 COPY collect.sh ffmpeg-shim /tmp/
-RUN chmod 0755 /tmp/collect.sh /tmp/ffmpeg-shim && /tmp/collect.sh "$JELLYFIN_12"
+RUN sh /tmp/collect.sh "$JELLYFIN_12"
 
 FROM ${JELLYFIN_PGSQL_10} AS src-pgsql-10
 ARG JELLYFIN_PGSQL_10
 COPY collect.sh ffmpeg-shim /tmp/
-RUN chmod 0755 /tmp/collect.sh /tmp/ffmpeg-shim && /tmp/collect.sh "$JELLYFIN_PGSQL_10"
+RUN sh /tmp/collect.sh "$JELLYFIN_PGSQL_10"
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 LABEL org.opencontainers.image.source=https://github.com/lhns/jellyfin-remote-ffmpeg \

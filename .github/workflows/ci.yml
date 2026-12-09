@@ -9,7 +9,6 @@ on:
 permissions:
   contents: read
 
-
 jobs:
   sources:
     # Repo variable CI_RUNNER names a self-hosted runner scale set; fork PRs never run on it.
@@ -33,16 +32,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: sh tests/run-unit.sh "${{ matrix.image }}"
 
-  images:
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: docker build -t jrf-wrapper:ci -f wrapper/Containerfile wrapper
-      - run: docker build -t jrf-worker:ci -f worker/Containerfile worker
-      - run: bash tests/smoke.sh jrf-wrapper:ci jrf-worker:ci
-
   e2e:
-    needs: [sources, images]
+    needs: sources
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     strategy:
@@ -53,6 +44,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: docker build -t jrf-wrapper:ci -f wrapper/Containerfile wrapper
       - run: docker build -t jrf-worker:ci -f worker/Containerfile worker
+      # Smokes every listed image, so each leg repeats it: seconds, against a job rebuilding both.
+      - run: bash tests/smoke.sh jrf-wrapper:ci jrf-worker:ci
       - run: OUT="$RUNNER_TEMP/e2e-out" bash tests/e2e/run.sh "${{ matrix.image }}" jrf-wrapper:ci jrf-worker:ci
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

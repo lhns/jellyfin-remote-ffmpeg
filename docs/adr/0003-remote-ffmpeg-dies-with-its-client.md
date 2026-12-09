@@ -1,7 +1,7 @@
 # 0003 — The remote ffmpeg dies with its client
 
 - Status: Accepted
-- Date: 2026-12-05, recorded 2026-12-09 (taken before this repo existed)
+- Date: 2026-12-05
 
 ## Context
 

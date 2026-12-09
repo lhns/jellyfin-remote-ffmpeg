@@ -1,7 +1,7 @@
 # 0008 — The worker replays a cached fMP4 start
 
 - Status: Accepted
-- Date: 2026-12-08, amended 2026-12-09, recorded 2026-12-09 (taken before this repo existed)
+- Date: 2026-12-08, amended 2026-12-09
 
 ## Context
 

@@ -15,6 +15,15 @@ import unittest
 WRAPPER = os.path.join(os.path.dirname(__file__), "..", "wrapper", "ffmpeg-wrapper")
 BASH = shutil.which("bash")
 
+
+def write_exe(path, body):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", newline="\n") as f:
+        f.write(body)
+    os.chmod(path, 0o755)
+    return path
+
+
 # Records argv, NUL-separated, to $OUT.
 STUB = '#!/bin/sh\nprintf "%s\\0" "$@" > "$OUT"\n'
 # The preflight (-version) succeeds without recording; the real call is recorded.
@@ -25,6 +34,14 @@ SSH_STUB = ('#!/bin/sh\ncase "$*" in *" -version") exit 0;; esac\nprintf "%s\\0"
 HLS = ["-analyzeduration", "200M", "-probesize", "1G", "-i", "file:/media/a.mkv",
        "-f", "hls", "-hls_time", "6", "/cache/transcodes/x.m3u8"]
 HLS_REWRITTEN = ["-analyzeduration", "5M", "-probesize", "50M"] + HLS[4:]
+SEEK = ["-ss", "30", "-i", "file:/media/a.mkv", "-map", "0:0"]
+
+# Like ssh, the pre-flight reads the caller's stdin unless given -n; the real call runs the remote
+# command locally. The remote ffmpeg records the first two bytes its stdin delivers.
+SSH_STDIN = ('#!/bin/sh\nfor a; do last=$a; done\n'
+             'case "$last" in -version) case " $* " in *" -n "*) ;; *) head -c 2 >/dev/null;; esac; exit 0;; esac\n'
+             'exec setsid -w sh -c "$last"\n')
+KEYS_FFMPEG = '#!/bin/sh\ntimeout 5 head -c 2 >"$KEYS"\n'
 
 
 @unittest.skipUnless(BASH, "needs bash")
@@ -40,22 +57,20 @@ class Wrapper(unittest.TestCase):
             shutil.copy(WRAPPER, os.path.join(self.d, n))
 
     def stub(self, name, body):
-        p = os.path.join(self.d, name)
-        with open(p, "w", newline="\n") as f:
-            f.write(body)
-        os.chmod(p, os.stat(p).st_mode | stat.S_IEXEC)
-        return p
+        return write_exe(os.path.join(self.d, name), body)
 
-    def run_wrapper(self, self_name, args, remote=True, ssh_up=True, raw=False):
-        env = dict(os.environ, OUT=self.out, FFMPEG_SSH_BIN=self.ssh,
-                   FFMPEG_SSH_TMPDIR=os.path.join(self.d, "tmp"),
-                   FFMPEG_SSH_LOCAL=os.path.join(self.d, "local"),
-                   FFMPEG_SSH_REMOTE="/remote")
+    def env(self, remote=True, **kw):
+        env = dict(os.environ, FFMPEG_SSH_BIN=self.ssh, FFMPEG_SSH_TMPDIR=os.path.join(self.d, "tmp"),
+                   FFMPEG_SSH_LOCAL=os.path.join(self.d, "local"), FFMPEG_SSH_REMOTE="/remote")
         env.pop("FFMPEG_SSH_WORKER", None)
         if remote:
             env["FFMPEG_SSH_WORKER"] = "worker:22"
-        subprocess.run([BASH, os.path.join(self.d, self_name), *args], env=env, check=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        env.update(kw)
+        return env
+
+    def run_wrapper(self, self_name, args, remote=True, ssh_up=True, raw=False):
+        subprocess.run([BASH, os.path.join(self.d, self_name), *args], env=self.env(remote, OUT=self.out),
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
         with open(self.out, "rb") as f:
             got = f.read().decode().split("\0")[:-1]
         if remote and ssh_up:  # the remote command line is the last ssh argument
@@ -112,18 +127,15 @@ class Wrapper(unittest.TestCase):
 
     def test_no_twin_outside_shipping(self):
         # The prefetch twin lives in the shipper, which only shipping HLS calls carry.
-        seek = ["-ss", "30", "-i", "file:/media/a.mkv", "-map", "0:0"]
-        for name, args in (("ffmpeg", seek + ["-f", "null", "-"]), ("ffprobe", seek),
-                           ("ffmpeg", seek + HLS[6:] + ["-version"])):
+        for name, args in (("ffmpeg", SEEK + ["-f", "null", "-"]), ("ffprobe", SEEK),
+                           ("ffmpeg", SEEK + HLS[6:] + ["-version"])):
             self.assertNotIn("prefetch", self.run_wrapper(name, args, raw=True))
-        self.assertIn("prefetch", self.run_wrapper("ffmpeg", seek + HLS[6:], raw=True))
+        self.assertIn("prefetch", self.run_wrapper("ffmpeg", SEEK + HLS[6:], raw=True))
 
     def test_no_twin_on_local_fallback(self):
         # The CPU fallback execs the local ffmpeg, once.
         self.stub(os.path.join("local", "ffmpeg"), '#!/bin/sh\nprintf "%s\\0" "$@" >> "$OUT"\n')
-        seek = ["-ss", "30", "-i", "file:/media/a.mkv", "-map", "0:0"] + HLS[6:]
-        got = self.run_wrapper("ffmpeg", seek, remote=False)
-        self.assertEqual(got, seek)
+        self.assertEqual(self.run_wrapper("ffmpeg", SEEK + HLS[6:], remote=False), SEEK + HLS[6:])
 
     def test_local_fallback_leaves_others(self):
         args = ["-analyzeduration", "200M", "-probesize", "1G", "/media/a.mkv"]
@@ -134,14 +146,9 @@ class Wrapper(unittest.TestCase):
         self.ssh = self.stub("ssh_out", '#!/bin/sh\ncase "$*" in *" -version") exit 0;; esac\n'
                              'printf FRAMES; printf ERR >&2\n')
         self.stub(os.path.join("local", "ffmpeg"), '#!/bin/sh\nprintf FRAMES; printf ERR >&2\n')
-        env = dict(os.environ, FFMPEG_SSH_BIN=self.ssh, FFMPEG_SSH_TMPDIR=os.path.join(self.d, "tmp"),
-                   FFMPEG_SSH_LOCAL=os.path.join(self.d, "local"), FFMPEG_SSH_REMOTE="/remote")
-        env.pop("FFMPEG_SSH_WORKER", None)
-        if remote:
-            env["FFMPEG_SSH_WORKER"] = "worker:22"
         # Files, not pipes: the wrapper's background stdin feeder can outlive it and would hold a pipe open.
         with open(os.path.join(self.d, "o"), "wb") as o, open(os.path.join(self.d, "e"), "wb") as e:
-            subprocess.run([BASH, os.path.join(self.d, "ffmpeg"), *args], env=env, check=True,
+            subprocess.run([BASH, os.path.join(self.d, "ffmpeg"), *args], env=self.env(remote), check=True,
                            stdin=subprocess.DEVNULL, stdout=o, stderr=e, timeout=30)
         with open(os.path.join(self.d, "o"), "rb") as o, open(os.path.join(self.d, "e"), "rb") as e:
             return o.read(), e.read()
@@ -159,36 +166,17 @@ class Wrapper(unittest.TestCase):
         self.assertEqual((out, sorted(err)), (b"", sorted(b"FRAMESERR")))
 
 
-# Like ssh, the pre-flight reads the caller's stdin unless given -n; the real call runs the remote
-# command locally. The remote ffmpeg records the first two bytes its stdin delivers.
-SSH_STDIN = ('#!/bin/sh\nfor a; do last=$a; done\n'
-             'case "$last" in -version) case " $* " in *" -n "*) ;; *) head -c 2 >/dev/null;; esac; exit 0;; esac\n'
-             'exec setsid -w sh -c "$last"\n')
-KEYS_FFMPEG = '#!/bin/sh\ntimeout 5 head -c 2 >"$KEYS"\n'
-
-
-@unittest.skipUnless(BASH and shutil.which("setsid") and sys.platform != "win32", "needs bash, setsid")
-class Preflight(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("setsid") and sys.platform != "win32", "needs setsid")
     def test_preflight_leaves_stdin_to_the_call(self):
         # Jellyfin's pause-key check writes "?q" at once and reads the answer; a pre-flight that
         # takes it leaves throttling off.
-        d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, d, True)
-        for name, body in (("ssh", SSH_STDIN), ("remote/ffmpeg", KEYS_FFMPEG)):
-            path = os.path.join(d, name)
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w", newline="\n") as f:
-                f.write(body)
-            os.chmod(path, 0o755)
-        wrapper = os.path.join(d, "ffmpeg")
-        shutil.copy(WRAPPER, wrapper)
-        keys = os.path.join(d, "keys")
-        env = dict(os.environ, FFMPEG_SSH_BIN=os.path.join(d, "ssh"), FFMPEG_SSH_WORKER="worker:22",
-                   FFMPEG_SSH_TMPDIR=os.path.join(d, "tmp"), FFMPEG_SSH_REMOTE=os.path.join(d, "remote"),
-                   FFMPEG_SSH_LOCAL=os.path.join(d, "nolocal"), KEYS=keys)
-        p = subprocess.Popen([BASH, wrapper, "-i", "file:/media/a.mkv", "-f", "mp4", os.path.join(d, "o.mp4")],
-                             env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
+        self.ssh = self.stub("ssh_stdin", SSH_STDIN)
+        self.stub("remote/ffmpeg", KEYS_FFMPEG)
+        keys = os.path.join(self.d, "keys")
+        env = self.env(FFMPEG_SSH_REMOTE=os.path.join(self.d, "remote"), KEYS=keys)
+        p = subprocess.Popen([BASH, os.path.join(self.d, "ffmpeg"), "-i", "file:/media/a.mkv", "-f", "mp4",
+                              os.path.join(self.d, "o.mp4")], env=env, stdin=subprocess.PIPE,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         p.stdin.write(b"?q")
         p.stdin.flush()
         p.wait(timeout=30)
@@ -198,21 +186,21 @@ class Preflight(unittest.TestCase):
 
 
 # The remote command runs locally in its own session, as sshd would run it.
-SSH_EXEC = '#!/bin/sh\nfor a; do last=$a; done\ncase "$last" in -version) exit 0;; esac\nexec setsid -w sh -c "$last"\n'
+SSH_HEAD = '#!/bin/sh\nfor a; do last=$a; done\ncase "$last" in -version) exit 0;; esac\n'
+SSH_EXEC = SSH_HEAD + 'exec setsid -w sh -c "$last"\n'
 # The same over a link of about 1 MB/s, so a transfer takes a while.
-SSH_SLOW = ('#!/bin/sh\nfor a; do last=$a; done\ncase "$last" in -version) exit 0;; esac\n'
+SSH_SLOW = (SSH_HEAD +
             'setsid -w sh -c "$last" | perl -e \'$|=1; while (sysread(STDIN, $b, 65536)) '
             '{ print $b; select(undef, undef, undef, 0.06) }\'\n')
 
 # The same, but the session's output is drained once the client is gone, as by an sshd that has
 # not noticed yet: the worker then lives on until the relay ends it.
-SSH_DRAIN = ('#!/bin/sh\nfor a; do last=$a; done\ncase "$last" in -version) exit 0;; esac\n'
+SSH_DRAIN = (SSH_HEAD +
              'setsid -w sh -c "$last" | perl -e \'$SIG{PIPE} = "IGNORE"; while (sysread(STDIN, $b, 65536)) '
              '{ syswrite(STDOUT, $b) or last } while (sysread(STDIN, $b, 65536)) {}\'\n')
 
 # The same with the worker's stderr on the session's stdout: a stray shell message breaks the records.
-SSH_ERR = ('#!/bin/sh\nfor a; do last=$a; done\ncase "$last" in -version) exit 0;; esac\n'
-           'exec setsid -w sh -c "$last" 2>&1\n')
+SSH_ERR = SSH_HEAD + 'exec setsid -w sh -c "$last" 2>&1\n'
 
 # Playlist names as Jellyfin's: hashes, which no other argument contains.
 X, Y = "0123456789abcdef", "fedcba9876543210"
@@ -323,6 +311,7 @@ class Shipping(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.d, True)
         self.t = self.mk("transcodes")
         self.ship = os.path.join(self.d, "ship")
+        self.ic = os.path.join(self.ship, "init", "v2")
         self.copy = self.mk("copy")
         self.ssh = self.exe("ssh", SSH_EXEC)
         self.mk("remote")
@@ -339,11 +328,7 @@ class Shipping(unittest.TestCase):
         return p
 
     def exe(self, name, body):
-        p = os.path.join(self.d, name)
-        with open(p, "w", newline="\n") as f:
-            f.write(body)
-        os.chmod(p, os.stat(p).st_mode | stat.S_IEXEC)
-        return p
+        return write_exe(os.path.join(self.d, name), body)
 
     def reap(self):
         for p in self.procs:
@@ -383,6 +368,18 @@ class Shipping(unittest.TestCase):
         p.stdin.write(k)
         p.stdin.flush()
 
+    def stop(self, p, how):
+        if how == "q":
+            self.key(p, b"q\n")
+        elif how == "kill":
+            os.kill(p.pid, signal.SIGKILL)
+        elif how == "term":
+            os.kill(p.pid, signal.SIGTERM)
+        elif how == "ffmpeg":
+            os.kill(self.fake_pid(), signal.SIGKILL)
+        elif how == "worker":  # the remote session dies: relay, shipper and ffmpeg at once
+            os.killpg(os.getpgid(self.fake_pid()), signal.SIGKILL)
+
     def fake_pid(self):
         with open(os.path.join(self.d, "fake.pid")) as f:
             return int(f.read())
@@ -397,6 +394,12 @@ class Shipping(unittest.TestCase):
     def content(self, d, f):
         with open(os.path.join(d, f), "rb") as h:
             return h.read()
+
+    def assert_quiet(self, secs):
+        """Nothing in the transcode dir changes for secs."""
+        before = self.snap()
+        time.sleep(secs)
+        self.assertEqual(self.snap(), before)
 
     def wait_for(self, cond, timeout=20):
         end = time.time() + timeout
@@ -415,9 +418,8 @@ class Shipping(unittest.TestCase):
 
     def assert_worker_clean(self):
         # The job dir goes first; staging after the stop's settle.
-        ic = os.path.join(self.ship, "init", "v2")
         self.wait_for(lambda: not [x for x in os.listdir(self.ship) if x != "init"] and not
-                      [x for x in (os.listdir(ic) if os.path.isdir(ic) else []) if x.startswith(".")],
+                      [x for x in (os.listdir(self.ic) if os.path.isdir(self.ic) else []) if x.startswith(".")],
                       timeout=10)
 
     def assert_fake_gone(self):
@@ -461,14 +463,9 @@ class Shipping(unittest.TestCase):
     def stop_mid_stream(self, how):
         p = self.start(segments=-1, delay=0.15)
         self.wait_for(lambda: len(self.segments()) >= 3)
-        if how == "q":
-            self.key(p, b"q\n")
-        else:
-            os.kill(p.pid, signal.SIGKILL)
+        self.stop(p, how)
         rc = p.wait(timeout=30)
-        before = self.snap()
-        time.sleep(5)
-        self.assertEqual(self.snap(), before)
+        self.assert_quiet(5)
         self.assert_fake_gone()
         self.assert_worker_clean()
         return rc
@@ -488,16 +485,14 @@ class Shipping(unittest.TestCase):
         t = time.time()
         self.assertEqual(p.wait(timeout=30), 0)
         self.assertLess(time.time() - t, 1)
-        before = self.snap()
-        time.sleep(3)
-        self.assertEqual(self.snap(), before)
+        self.assert_quiet(3)
         self.assertNotIn("x.ship", self.files())
         self.assert_shipped_as_written()
         self.assert_fake_gone()
         self.assert_worker_clean()
 
     def test_q_at_launch(self):
-        # Before the receiver handles it, a q takes the old path: ffmpeg ends, the tail ships.
+        # Before the receiver handles it, a q takes the slow path: ffmpeg ends, the tail ships.
         p = self.start(segments=-1, delay=0.05)
         self.key(p, b"q\n")
         self.assertEqual(p.wait(timeout=30), 0)
@@ -523,10 +518,7 @@ class Shipping(unittest.TestCase):
     def restart_same_name(self, how):
         a = self.start(segments=-1, delay=0.15)
         self.wait_for(lambda: len(self.segments()) >= 3)
-        if how == "q":
-            self.key(a, b"q\n")
-        else:
-            os.kill(a.pid, signal.SIGKILL)
+        self.stop(a, how)
         a.wait(timeout=30)
         before = self.numbered_segments()
         b = self.start(segments=3, delay=0.05, start=100, seed="b")
@@ -572,13 +564,11 @@ class Shipping(unittest.TestCase):
         self.assert_worker_clean()  # the worker settles the cache after the trailer
 
     def entries(self):
-        ic = os.path.join(self.ship, "init", "v2")
-        return sorted(e for e in os.listdir(ic) if not e.startswith(".")) if os.path.isdir(ic) else []
+        return sorted(e for e in os.listdir(self.ic) if not e.startswith(".")) if os.path.isdir(self.ic) else []
 
     def entry(self):
         (e,) = self.entries()
-        return {n: self.content(os.path.join(self.ship, "init", "v2", e), n)
-                for n in sorted(os.listdir(os.path.join(self.ship, "init", "v2", e)))}
+        return {n: self.content(os.path.join(self.ic, e), n) for n in sorted(os.listdir(os.path.join(self.ic, e)))}
 
     def triple(self, name, d=None, depth=2):
         d = d or self.t
@@ -709,11 +699,10 @@ class Shipping(unittest.TestCase):
 
     def test_stale_staging_dir_not_reused(self):
         # Junk staging dirs for the PIDs a shipper may get next: none may leak into the entry.
-        ic = os.path.join(self.ship, "init", "v2")
         for pid in range(os.getpid(), os.getpid() + 400):
-            os.makedirs(os.path.join(ic, ".%d" % pid))
+            os.makedirs(os.path.join(self.ic, ".%d" % pid))
             for n in ("i", "0", "1"):
-                with open(os.path.join(ic, ".%d" % pid, n), "wb") as f:
+                with open(os.path.join(self.ic, ".%d" % pid, n), "wb") as f:
                     f.write(b"junk")
         p = self.start(segments=4, delay=0.05, name=X, inp=self.media())
         self.assertEqual(p.wait(timeout=60), 0)
@@ -728,12 +717,11 @@ class Shipping(unittest.TestCase):
         self.assertIn(self.entry(), (self.triple(X, self.copy, 3), self.triple(Y, self.copy, 3)))
 
     def test_eviction_over_budget(self):
-        ic = os.path.join(self.ship, "init", "v2")
         for k, age in (("old1", 300), ("old2", 200), ("old3", 100)):
-            os.makedirs(os.path.join(ic, k))
-            with open(os.path.join(ic, k, "i"), "wb") as f:
+            os.makedirs(os.path.join(self.ic, k))
+            with open(os.path.join(self.ic, k, "i"), "wb") as f:
                 f.truncate(900 << 20)  # sparse: counted by apparent size
-            os.utime(os.path.join(ic, k), (time.time() - age, time.time() - age))
+            os.utime(os.path.join(self.ic, k), (time.time() - age, time.time() - age))
         self.job(X, "a")
         self.wait_for(lambda: len(self.entries()) == 3)
         self.assertNotIn("old1", self.entries())
@@ -745,7 +733,7 @@ class Shipping(unittest.TestCase):
         self.ssh = self.exe("ssh_slow", SSH_SLOW)
         p = self.start(segments=3, delay=0.05, name=Y, seed="b", inp=self.media())
         self.wait_for(lambda: Y + ".ship" in self.files())
-        shutil.rmtree(os.path.join(self.ship, "init", "v2", e))
+        shutil.rmtree(os.path.join(self.ic, e))
         self.assertEqual(p.wait(timeout=60), 0)
         self.assertTrue(self.replayed())
 
@@ -803,9 +791,7 @@ class Shipping(unittest.TestCase):
         t = time.time()
         self.assertEqual(p.wait(timeout=30), 0)
         self.assertLess(time.time() - t, 1)
-        before = self.snap()
-        time.sleep(3)
-        self.assertEqual(self.snap(), before)
+        self.assert_quiet(3)
         names = [f for f in self.files() if f.startswith(Y)]
         self.assertNotIn(Y + ".ship", names)
         self.assertNotIn(Y + "2.mp4", names)
@@ -815,7 +801,7 @@ class Shipping(unittest.TestCase):
         self.assert_worker_clean()
         self.assertEqual(self.entry(), entry)
 
-    # N+1 links (README.md, "N+1 links"): every shipping job makes them.
+    # N+1 links (README.md, "N+1 links").
 
     def links(self):
         return sorted(f for f in os.listdir(self.t) if os.path.islink(os.path.join(self.t, f)))
@@ -896,31 +882,24 @@ class Shipping(unittest.TestCase):
         self.wait_for(lambda: len(self.segments()) >= 3 and self.links())
         return p
 
-    def announce_stop(self, how):
+    def stop_linked(self, how):
         p = self.linked_job()
-        if how == "q":
-            self.key(p, b"q\n")
-        elif how == "ffmpeg":
-            os.kill(self.fake_pid(), signal.SIGKILL)
-        elif how == "worker":  # the remote session dies: relay, shipper and ffmpeg at once
-            os.killpg(os.getpgid(self.fake_pid()), signal.SIGKILL)
-        else:
-            os.kill(p.pid, signal.SIGTERM)
+        self.stop(p, how)
         p.wait(timeout=30)
         self.assertEqual(self.links(), [])  # gone before the PID Jellyfin holds exits
         self.assert_fake_gone()
 
     def test_links_q(self):
-        self.announce_stop("q")
+        self.stop_linked("q")
 
     def test_links_term(self):
-        self.announce_stop("term")
+        self.stop_linked("term")
 
     def test_links_ffmpeg_killed(self):
-        self.announce_stop("ffmpeg")
+        self.stop_linked("ffmpeg")
 
     def test_links_worker_lost(self):
-        self.announce_stop("worker")
+        self.stop_linked("worker")
 
     def test_links_receiver_sigkill(self):
         # The link outlives a SIGKILLed receiver (a 404 meanwhile); the wrapper's feed removes it.
@@ -929,9 +908,7 @@ class Shipping(unittest.TestCase):
         p.wait(timeout=30)
         self.wait_for(lambda: not self.links(), timeout=4)
         self.assert_fake_gone()
-        before = self.snap()
-        time.sleep(2)
-        self.assertEqual(self.snap(), before)
+        self.assert_quiet(2)
         self.assert_shipped_as_written()
 
     def test_links_never_replaces_or_removes_a_real_file(self):
@@ -1081,10 +1058,7 @@ class Shipping(unittest.TestCase):
         p = self.twin_job(segments=-1, delay=0.15, twin_env=env)
         self.wait_for(lambda: len(self.segments()) >= 2 and self.twin_started())
         t = time.time()
-        if how == "q":
-            self.key(p, b"q\n")
-        else:
-            os.kill(p.pid, signal.SIGKILL)
+        self.stop(p, how)
         p.wait(timeout=30)
         return t
 

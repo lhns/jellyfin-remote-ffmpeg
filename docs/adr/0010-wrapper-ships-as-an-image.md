@@ -1,7 +1,7 @@
 # 0010 — The wrapper ships as an image, with its own ssh
 
 - Status: Accepted
-- Date: 2026-12-09
+- Date: 2026-12-09, amended 2026-12-09
 
 ## Context
 
@@ -24,7 +24,7 @@ image's loader, which only works while both share a glibc.
 
 ## Consequences
 
-- On the Jellyfin side the wrapper still needs bash (4.3 or later), perl and coreutils from the
-  Jellyfin image; the smoke test checks them in every listed Jellyfin image.
+- On the Jellyfin side the wrapper still needs bash (5.0 or later, for `$EPOCHREALTIME`), perl and
+  coreutils from the Jellyfin image; the smoke test checks them in every listed Jellyfin image.
 - An ssh security fix needs a release of this repo; Renovate bumps the Debian base.
 - The launcher must be called by absolute path (`${0%/bin/*}` finds the mount).
