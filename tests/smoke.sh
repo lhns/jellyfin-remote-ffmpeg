@@ -4,18 +4,10 @@ set -euo pipefail
 wrapper=$1 worker=$2
 here=$(cd "$(dirname "$0")" && pwd)
 
+# The worker build itself runs every ffmpeg dir and checks their libraries (worker/setup.sh).
 echo "== worker: $worker"
 docker run --rm --entrypoint sh "$worker" -c '
 set -eu
-[ ! -e /usr/lib/jellyfin-ffmpeg ] || { echo "/usr/lib/jellyfin-ffmpeg exists"; exit 1; }
-n=0
-for d in /usr/lib/jellyfin-ffmpeg-*/; do
-  d=${d%/}; n=$((n + 1))
-  test -x "$d/ffmpeg" && test -x "$d/ffprobe"
-  "$d/ffmpeg" -hide_banner -version | head -n1
-  "$d/ffprobe" -version | head -n1
-done
-[ "$n" -ge 1 ] || { echo "no ffmpeg dirs"; exit 1; }
 mkdir -p /run/sshd /run/sshd-keys
 ssh-keygen -q -t ed25519 -N "" -f /run/sshd-keys/ssh_host_ed25519_key
 /usr/sbin/sshd -t && echo "sshd -t ok"

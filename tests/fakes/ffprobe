@@ -1,0 +1,8 @@
+#!/bin/sh
+# Fake ffprobe: video packet durations of init + one segment, 72 frames if whole, 36 if cut.
+# Leaves $FAKE_PROBED behind; sleeps $FAKE_PROBE_SLEEP first.
+for a; do f=$a; done
+[ -z "$FAKE_PROBED" ] || : >>"$FAKE_PROBED"
+sleep "${FAKE_PROBE_SLEEP:-0}"
+n=36; [ "$(tail -c 7 "$f")" = "#WHOLE#" ] && n=72
+i=0; while [ $i -lt $n ]; do echo 0.041708; i=$((i + 1)); done

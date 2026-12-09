@@ -102,12 +102,11 @@ file it still holds dirty.
 
 Jellyfin serves segment N only once a file named N+1 exists, which costs one segment's encode on
 every start and seek. Here a final name already means complete, so once N is in place the
-receiver links N+1 to `/dev/null/ffmpeg-wrapper-<pid>-<time>`, a path that cannot exist, and
-ffmpeg's real N+1 is renamed over it ([ADR 0012](docs/adr/0012-n-plus-1-links.md)).
+receiver links N+1 to `/dev/null/ffmpeg-wrapper-<pid>-<time>`, a path that cannot exist (the
+link never replaces a file), and ffmpeg's real N+1 is renamed over it ([ADR 0012](docs/adr/0012-n-plus-1-links.md)).
 
-- Jellyfin's `File.Exists` is true for the dangling link, so it serves N. Serving the link itself
-  is a 404 on Jellyfin 12.4 and 10.11, never an empty segment (an empty file would be a 200 with
-  0 bytes).
+- Jellyfin serves N once the link exists; a request for the link itself is a 404 on Jellyfin
+  12.4 and 10.11.
 - **Cleanup**: the receiver removes its link on every exit it sees, the wrapper's stdin feeder
   after a SIGKILL (within ~1 s), and the next job at that name any stale one. Only links to that
   job's own target are removed, never a file.
@@ -121,9 +120,9 @@ first segments' bytes while the main job is still initialising the GPU, so the m
 hit the page cache ([ADR 0013](docs/adr/0013-prefetch-twin.md)).
 
 - **Arguments**: an allowlist from the main job's input side (`-ss`, `-analyzeduration`,
-  `-probesize`, input `-f`, the first `-i`) and its positive `-map 0:…`. Hardware options are never
-  copied, since `-init_hw_device` alone starts CUDA. Anything unexpected (a filter-output map, no
-  input-0 map, a non-file input, a fractional `-hls_time`) starts no twin.
+  `-probesize`, input `-f`, the first `-i`) and its positive `-map 0:…`; nothing else, hardware
+  options included. Anything unexpected (a filter-output map, no input-0 map, a non-file input, a
+  fractional `-hls_time`) starts no twin.
 - **Only the job's own streams**: with `-map 0`, a mapped subtitle stream that never reaches `-t`
   keeps ffmpeg reading to its wall bound.
 - **Bounds**: `timeout --foreground -s KILL 10`. `--foreground` keeps it in the session's process
@@ -205,13 +204,14 @@ reason for the decision named.
 
 ## Development
 
-- `tests/test_ffmpeg_wrapper.py`: the wrapper against stubs (ssh that runs the remote command
-  locally, a fake ffmpeg that writes like ffmpeg's HLS muxer). Runs in each listed Jellyfin image:
-  `tests/run-unit.sh <image>`.
+- `tests/test_*.py`: the wrapper against stubs (ssh that runs the remote command locally, the
+  fake ffmpeg and ffprobe in `tests/fakes/`, which write like ffmpeg's HLS muxer). Runs in each
+  listed Jellyfin image: `tests/run-unit.sh <image>`.
 - `tests/smoke.sh`: both images built, the wrapper image mounted into each listed Jellyfin image.
 - `tests/e2e/run.sh`: a real Jellyfin, the wrapper image, the worker image and a generated movie;
   playback through the API.
-- CI runs all three on every pull request ([docs/design.md](docs/design.md), "CI").
+- `tests/lint.sh`: shellcheck, also on the scripts embedded in the wrapper, and `perl -c`.
+- CI runs all four on every pull request ([docs/design.md](docs/design.md), "CI").
 
 ## Licence
 

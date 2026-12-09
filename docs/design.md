@@ -19,8 +19,15 @@ worker/
   sshd_config         /etc/ssh/sshd_config.d/worker.conf
   entrypoint.sh       host key per start, authorized_keys, sshd
 tests/
-  test_ffmpeg_wrapper.py   unit tests of the wrapper against stubs
-  run-unit.sh              runs them inside a given Jellyfin image
+  test_args.py             unit tests: argument rewrites, pre-flight and fallback, stdout routing
+  test_shipping.py         unit tests: segment shipping and its stops
+  test_init_cache.py       unit tests: the init cache
+  test_links.py            unit tests: N+1 links
+  test_twin.py             unit tests: the prefetch twin
+  helpers.py               the shipping tests' fixtures and stubs
+  fakes/                   fake ffmpeg and ffprobe for the remote side
+  run-unit.sh              runs the unit tests inside a given Jellyfin image
+  lint.sh                  shellcheck, dash -n and perl -c, also on the wrapper's embedded scripts
   sources.sh               the source Jellyfin images, from worker/Containerfile
   smoke.sh                 checks of both built images
   e2e/                     real Jellyfin + wrapper image + worker image, playback over the API
@@ -82,6 +89,8 @@ hand.
   tests use no host bind mounts or host networking. The same commands run on `ubuntu-latest`'s
   Docker, with BuildKit.
 - **Jobs**:
+  - `lint`: `tests/lint.sh` (shellcheck on every script and on the relay and shipper inside the
+    wrapper, `dash -n` on those two, `perl -c` on the receiver) and actionlint.
   - `sources`: the source Jellyfin images, read from `worker/Containerfile`, as the matrix of
     the other jobs.
   - `unit`: `tests/run-unit.sh <image>` for each source image: the unit tests inside the real
