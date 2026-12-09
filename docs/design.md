@@ -82,6 +82,8 @@ hand.
   tests use no host bind mounts or host networking. The same commands run on `ubuntu-latest`'s
   Docker, with BuildKit.
 - **Jobs**:
+  - `lint`: `tests/lint.sh` (shellcheck on every script and on the relay and shipper inside the
+    wrapper, `dash -n` on those two, `perl -c` on the receiver) and actionlint.
   - `sources`: the source Jellyfin images, read from `worker/Containerfile`, as the matrix of
     the other jobs.
   - `unit`: `tests/run-unit.sh <image>` for each source image: the unit tests inside the real

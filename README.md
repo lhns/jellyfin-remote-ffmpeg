@@ -210,7 +210,8 @@ reason for the decision named.
 - `tests/smoke.sh`: both images built, the wrapper image mounted into each listed Jellyfin image.
 - `tests/e2e/run.sh`: a real Jellyfin, the wrapper image, the worker image and a generated movie;
   playback through the API.
-- CI runs all three on every pull request ([docs/design.md](docs/design.md), "CI").
+- `tests/lint.sh`: shellcheck, also on the scripts embedded in the wrapper, and `perl -c`.
+- CI runs all four on every pull request ([docs/design.md](docs/design.md), "CI").
 
 ## Licence
 

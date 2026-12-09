@@ -10,6 +10,19 @@ permissions:
   contents: read
 
 jobs:
+  lint:
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: bash tests/lint.sh
+      # stdin, not a bind mount: the self-hosted runners have none. $n: shellcheck reads
+      # -stdin-filename "$f" <"$f" as a write to the file it reads (SC2094).
+      - run: |
+          for f in .github/workflows/*.yml; do
+            n=$f
+            docker run --rm -i rhysd/actionlint:1.7.7@sha256:887a259a5a534f3c4f36cb02dca341673c6089431057242cdc931e9f133147e9 -stdin-filename "$n" - <"$f"
+          done
+
   sources:
     # Repo variable CI_RUNNER names a self-hosted runner scale set; fork PRs never run on it.
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
