@@ -29,7 +29,8 @@ sonames.
   `LD_LIBRARY_PATH`, so it would feed one version's libraries to the others. The build checks this
   and resolves every library of every version with `ldd`.
 - **System libraries** are the union of the copied packages' `Depends`, installed with
-  `apt-get satisfy` on the same Debian release as the Jellyfin images.
+  `apt-get satisfy` on the same Debian release as the Jellyfin images, plus the source images'
+  font packages: libass falls back to them for text subtitles without attachments.
 - **The image records its sources**: `/usr/share/jellyfin-remote-ffmpeg/sources/` in the image and,
   on released images, the label `io.github.lhns.jellyfin-remote-ffmpeg.sources`
   (`<source image digest>=<dir>;…`), so a deployment can check that its worker carries its
