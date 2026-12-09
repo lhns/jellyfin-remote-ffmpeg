@@ -1,0 +1,378 @@
+#!/bin/bash
+set -u
+self=${0##*/}                                           # ffmpeg | ffprobe
+worker=${FFMPEG_SSH_WORKER:-}
+user=${FFMPEG_SSH_USER:-root}
+key=${FFMPEG_SSH_KEY:-/opt/ssh-ffmpeg/id}
+remote=${FFMPEG_SSH_REMOTE:-/usr/lib/jellyfin-ffmpeg}
+localdir=${FFMPEG_SSH_LOCAL:-/usr/lib/jellyfin-ffmpeg}
+tmpdir=${FFMPEG_SSH_TMPDIR:-/cache/transcodes/tmp}
+shipdir=${FFMPEG_SSH_SHIPDIR:-/var/cache/ffmpeg-ship}   # on the worker
+ssh=${FFMPEG_SSH_BIN:-/opt/ssh-ffmpeg/bin/ssh}
+
+# The initContainer used to mkdir this; there is no initContainer any more. Jellyfin's own
+# TMPDIR points here too, and a missing transcode tmpdir fails the transcode rather than falling
+# back, so it is created on the way past.
+mkdir -p "$tmpdir" 2>/dev/null || true
+
+# Playback transcodes only (ffmpeg writing HLS): Jellyfin's analyzeduration/probesize make ffmpeg
+# read until every PGS track has a packet, which delays the first segment. Library probing
+# (ffprobe) and every other call keep the defaults: subtitle canvas sizes come from them.
+hls=0 pl=
+if [ "$self" = ffmpeg ]; then
+  prev=
+  for a in "$@"; do
+    { [ "$prev" = -f ] && [ "$a" = hls ]; } && hls=1
+    [ "$prev" = -i ] || case "$a" in *.m3u8) hls=1 pl=$a;; esac
+    prev=$a
+  done
+fi
+if [ "$hls" = 1 ]; then
+  args=() prev=
+  for a in "$@"; do
+    case "$prev" in
+      -analyzeduration) a=5M;;
+      -probesize) a=50M;;
+    esac
+    args+=("$a") prev=$a
+  done
+  set -- "${args[@]}"
+fi
+
+run_local() { exec "$localdir/$self" "$@"; }           # CPU fallback
+
+# No worker configured -> straight to local (safe default / disable switch).
+[ -n "$worker" ] || run_local "$@"
+
+host=${worker%%:*}
+port=${worker##*:}
+# No -t: stdin is a pipe, so it never allocated a pty, and a pty would mangle ffprobe's stdout.
+sshopts=(-q
+  -o ConnectTimeout=1 -o ConnectionAttempts=1
+  -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+  -o ControlMaster=auto -o ControlPath=/dev/shm/ssh-ffmpeg-%r@%h:%p -o ControlPersist=300
+  -o ServerAliveInterval=10 -o ServerAliveCountMax=3
+  -i "$key")
+[ "$port" != "$worker" ] && sshopts+=(-p "$port")
+target="$user@$host"
+
+# Pre-flight reachability (rffmpeg marks a host bad on any non-zero and falls
+# back to local); also warms the ControlMaster the real call reuses. ~1s.
+# -n: without it this ssh eats stdin meant for the real call, e.g. the "?q" of Jellyfin's
+# pause-key check, which then finds no "p" key and never throttles.
+# timeout: through a ControlMaster whose worker stopped answering, ConnectTimeout never applies.
+if ! timeout 3 "$ssh" -n "${sshopts[@]}" "$target" "$remote/ffmpeg" -version >/dev/null 2>&1; then
+  run_local "$@"
+fi
+
+# Appends each further argument to the variable named $1 as " 'value'", POSIX single-quoted.
+# No $(...) per value and no char-by-char loop: both are slow in the pod (README.md, "Remote
+# ffmpeg"). Not ${s//\'/...}: bash's replacement-string backslash handling is version-dependent.
+qadd() {
+  local -n v=$1
+  local s r
+  shift
+  for s; do
+    r=
+    while [[ $s == *\'* ]]; do r+=${s%%\'*}"'\''"; s=${s#*\'}; done
+    v+=" '$r$s'"
+  done
+}
+
+# On a dropped session sshd kills nothing (no pty) and ffmpeg ignores stdin EOF and SIGPIPE, so
+# ffmpeg reads stdin through this relay: EOF there means the client died (see feed), and the relay
+# kills the session's process group. cat passes q/p/u unbuffered.
+# shellcheck disable=SC2016  # expands on the worker
+relay='exec 4<&0
+d=$(mktemp -d) && mkfifo "$d/in" || exec "$@"
+"$@" <"$d/in" 4<&- & p=$!
+exec 3>"$d/in"; rm -r "$d"
+{ trap "" TERM; cat <&4 >&3; kill -0 $p || exit; kill -TERM 0; sleep 5; kill -KILL 0; } >/dev/null 2>&1 &
+exec 3>&- 4<&-
+wait $p'
+# ffprobe, any ffmpeg call carrying a capability/probe flag, and one whose output is stdout
+# (last argument -, pipe: or pipe:1; IntroSkipper reads frames there) keep stdout on stdout.
+# A real transcode routes stdout -> stderr.
+special=0
+[ "$self" = ffprobe ] && special=1
+[ $# -gt 0 ] && case "${@: -1}" in -|pipe:|pipe:1) special=1;; esac
+for a in "$@"; do
+  case "$a" in
+    -version|-encoders|-decoders|-hwaccels|-filters|-h|-muxers|-fp_format) special=1; break;;
+  esac
+done
+
+# Playback transcodes write on the worker's own disk and the files come back over this session
+# (README.md, "Segment shipping"): Jellyfin stats every segment on each request, and a stat of a
+# file still dirty in another CephFS client costs seconds.
+ship=0
+[ "$hls" = 1 ] && [ "$special" = 0 ] && case "$pl" in /?*/*.m3u8) ship=1;; esac
+
+# Worker side: ffmpeg's playlist and segment paths move into a per-job dir, temp_file makes a
+# final name mean complete. Records on stdout: "F size name" + bytes per finished file, each
+# playlist after the segments it lists, then "X status".
+IFS= read -r -d '' shipper <<'EOF'
+b=$1 o=$2 pl=$3; shift 3
+case $b in /?*) ;; *) exit 1;; esac
+for x in "$b"/*; do
+  case ${x##*/} in ''|*[!0-9]*) continue;; esac
+  kill -0 "${x##*/}" 2>/dev/null || rm -rf "$x"
+done
+for x in "$b"/init/* "$b"/init/.[0-9]*; do              # the cache's first layout
+  [ "$x" = "$b/init/v2" ] || rm -rf "$x"
+done
+for x in "$b"/init/v2/.[0-9]*; do
+  [ -e "$x" ] || continue
+  x=${x##*/.}
+  kill -0 "${x%%[!0-9]*}" 2>/dev/null || rm -rf "$b/init/v2/.$x"
+done
+d=$b/$$ ic=$b/init/v2
+rm -rf "$d" "$ic/.$$" "$ic/.$$c" && mkdir -p "$d/out" || exit 1
+# The relay's TERM to the group must not cut the cleanup short. A file created by a ffmpeg that
+# is still dying can make the first rm fail.
+trap 'trap "" TERM; rm -rf "$ic/.$$" "$ic/.$$c"; rm -rf "$d" 2>/dev/null || { sleep 1; rm -rf "$d"; }' EXIT
+# KILL: ffmpeg drains its pipeline on TERM as on q, and nobody wants this output any more. No
+# wait: here it can hang until the relay's KILL, 5 s after its TERM, which skips the cleanup; so
+# the job dir goes first and settle is bounded.
+trap 'trap "" TERM INT HUP; [ -z "$f" ] || kill -9 "$f" 2>/dev/null; rm -rf "$d"; settle; exit 143' TERM INT HUP
+put() { s=$(wc -c <"$1") && printf 'FFSHIP F %s %s\n' "$s" "$2" && cat "$1" && rm "$1"; }
+ff=$3 f=''                                               # env TMPDIR=… <ffmpeg> <arguments>
+argc=$# i=0 p='' init='' tf='' ss='' in='' sp='' st=${pl%.m3u8} k='' ht='' kg='' kx='' vc=''
+for a in "$@"; do
+  [ $i = 0 ] && set --
+  i=$((i + 1))
+  # The init cache's key: the arguments with this job's paths and playlist name taken out.
+  x=${a#"$o"/}
+  while [ -n "$st" ] && [ "${x#*"$st"}" != "$x" ]; do x=${x%%"$st"*}@${x#*"$st"}; done
+  k="$k
+$x"
+  [ "$a" = -ss ] && ss=1
+  [ "$p" = -i ] && in="$in
+${a#file:}"
+  [ "$p" = -i ] || case $a in "$o"/*) a=$d/out/${a#"$o"/};; esac
+  case $p in
+    -hls_flags) a=$a+temp_file tf=1;;
+    -hls_fmp4_init_filename) init=${a##*/};;
+    -hls_segment_filename) sp=${a##*/};;
+    -hls_time) ht=$a;;
+    -c:v|-c:v:0|-codec:v|-codec:v:0|-vcodec) [ "$a" = copy ] && vc=1;;
+    -g|-g:v|-g:v:0) case $a in ''|*[!0-9]*) ;; *) kg=$a;; esac;;
+    -force_key_frames|-force_key_frames:*) kx=$a;;
+  esac
+  [ $i = "$argc" ] && [ -z "$tf" ] && set -- "$@" -hls_flags temp_file
+  set -- "$@" "$a"
+  p=$a
+done
+# Init cache (README.md, "Init cache"): a position-0 fMP4 job first replays the cached init and
+# segments 0, 1 and, in a depth-3 entry, 2; ffmpeg's own copies of them are dropped. ffmpeg
+# always runs.
+key='' hit='' hk='' s0='' s1='' s2='' s3='' fp=${ff%/*}/ffprobe
+case $sp in
+  *%d*) x=${sp%%"%d"*} y=${sp#*"%d"} s0=${x}0$y s1=${x}1$y s2=${x}2$y s3=${x}3$y;;
+esac
+# Keyframes forced at every -hls_time (Jellyfin's expression) or every -g frames: only then does
+# a segment's length show whether it is whole. Otherwise only its successor does.
+if [ -n "$ht" ] && [ -z "$vc" ]; then
+  if [ "$kx" = "expr:gte(t,n_forced*$ht)" ]; then kg=0; elif [ -z "$kg" ] || [ "$kg" = 0 ]; then kg=; fi
+else
+  kg=
+fi
+if [ -n "$init" ] && [ -n "$s0" ] && [ -z "$ss" ] && [ -n "$st" ] && [ -n "$in" ] && x=$(
+     IFS='
+'
+     set -f
+     for y in $in "$ff"; do [ -f "$y" ] && stat -L -c '%s %Y %i %Z' -- "$y" || exit 1; done
+     cat /proc/sys/kernel/random/boot_id); then
+  key=$(printf '%s\n' "$k" "$x" | sha256sum) key=${key%% *}
+  # Links: an entry is never changed, only replaced or removed, and a link keeps the bytes.
+  for x in 3 2; do
+    if ! ln "$ic/$key.$x/i" "$ic/$key.$x/0" "$ic/$key.$x/1" "$d/" 2>/dev/null ||
+      { [ $x = 3 ] && ! ln "$ic/$key.$x/2" "$d/" 2>/dev/null; }; then
+      rm -f "$d/i" "$d/0" "$d/1"; continue
+    fi
+    touch -c "$ic/$key.$x"
+    trap '' PIPE
+    put "$d/i" "$init" && put "$d/0" "$s0" && put "$d/1" "$s1" &&
+      { [ $x = 2 ] || put "$d/2" "$s2"; } || exit 1
+    trap - PIPE
+    hit=$x hk=$key.$x
+    # A depth-2 hit keeps the key: its own segment 2, once whole, makes the entry depth 3.
+    if [ $x = 3 ]; then key=; elif ! { mkdir -p "$ic/.$$" && ln "$ic/$hk/i" "$ic/$hk/0" \
+      "$ic/$hk/1" "$ic/.$$/"; }; then key=; fi
+    break
+  done
+fi
+# A miss links init and segments 0-2 aside as they ship; an entry (<key>.<depth>) appears by
+# renaming a dir of links once its last segment is known whole (README.md, "Init cache"): ffmpeg
+# renames a cut-short last segment into place. A mismatch on a hit (bad) stops all commits.
+commit() {
+  [ ! -e "$ic/.$$/bad" ] && [ ! -e "$ic/$key.3" ] && { [ "$1" = 3 ] || [ ! -e "$ic/$key.2" ]; } ||
+    return 0
+  rm -rf "$ic/.$$c"
+  mkdir "$ic/.$$c" && ln "$ic/.$$/i" "$ic/.$$/0" "$ic/.$$/1" "$ic/.$$c/" &&
+    { [ "$1" = 2 ] || ln "$ic/.$$/2" "$ic/.$$c/"; } &&
+    [ "$(du -sk --apparent-size "$ic/.$$c" | cut -f1)" -le 204800 ] &&
+    mv -T "$ic/.$$c" "$ic/$key.$1" 2>/dev/null &&
+    { [ "$1" = 2 ] || rm -rf "$ic/$key.2"; }
+  rm -rf "$ic/.$$c"
+  # shellcheck disable=SC2011  # entry names are hex
+  (cd "$ic" && ls -t | xargs -r du -sk --apparent-size -- | awk '{ t += $1 } t > 2097152 { print $2 }' |
+    while read -r e; do rm -rf "${e:?}"; done)
+}
+# Each probe gets 1 s and fails closed, so a stop's settle stays well inside the relay's 5 s.
+whole() {
+  [ -e "$ic/.$$/$1" ] && cat "$ic/.$$/i" "$ic/.$$/$1" >"$ic/.$$/p" &&
+    x=$(timeout 1 "$fp" -v error -select_streams v:0 -show_entries packet=duration_time -of csv=p=0 \
+      "$ic/.$$/p" </dev/null) &&
+    printf '%s\n' "$x" | awk -v t="$ht" -v g="$kg" \
+      '$1 != "" { s += $1; n++ } END { exit !(n && s + s / n / 2 >= t && (!g || n % g == 0)) }'
+}
+settle() {
+  [ -n "$key" ] && [ -n "$kg" ] && [ ! -e "$ic/.$$/bad" ] && [ ! -e "$ic/$key.3" ] || return 0
+  if [ -e "$ic/$key.2" ]; then
+    whole 2 && commit 3
+  elif whole 0 && whole 1; then
+    if whole 2; then commit 3; else commit 2; fi
+  fi
+}
+exec 5<&0
+"$@" <&5 >&2 5<&- &
+f=$!
+exec 5<&-
+(
+  trap '' PIPE
+  set -f
+  IFS='
+'
+  rc=0
+  stage() {
+    case $1 in
+      "$init") n=i;; "$s0") n=0;; "$s1") n=1;;
+      "$s2") commit 2; n=2;;
+      "$s3") commit 3; key=; return 0;;
+      *) return 0;;
+    esac
+    [ ! -e "$ic/.$$/$n" ] || return 0
+    if ! { mkdir -p "$ic/.$$" && ln "$d/f" "$ic/.$$/$n"; }; then rm -rf "$ic/.$$"; key=; fi
+  }
+  # The playlist is claimed before the listing, so every segment it names is already final.
+  # The init file has no temp name: it is complete once a segment shows up.
+  sweep() {
+    c=
+    mv "$d/out/$pl" "$d/pl" 2>/dev/null && c=1
+    list=$(ls -tr "$d/out") || return
+    for name in $list; do
+      case $name in
+        *.tmp) continue;;
+        "$init") [ "$1" = 1 ] || [ "$name" != "$list" ] || continue;;
+      esac
+      mv "$d/out/$name" "$d/f" || return
+      # A replayed name: ffmpeg's own copy, once known whole (the init; a segment whose successor
+      # exists, unless ffmpeg failed), must equal the entry's, or the entry goes.
+      if [ -n "$hit" ]; then
+        case $name in
+          "$init") n=i x=;; "$s0") n=0 x=$s1;; "$s1") n=1 x=$s2;;
+          "$s2") n=; [ "$hit" = 2 ] || n=2 x=$s3;; *) n=;;
+        esac
+        if [ -n "$n" ]; then
+          if [ "$rc" = 0 ] && { [ -z "$x" ] || [ -e "$d/out/$x" ]; } && [ -e "$ic/$hk/$n" ] &&
+            ! cmp -s "$d/f" "$ic/$hk/$n"; then
+            rm -rf "$ic/${hk:?}"
+            [ -z "$key" ] || : >"$ic/.$$/bad"
+          fi
+          rm "$d/f"; continue
+        fi
+      fi
+      [ -z "$key" ] || stage "$name"
+      put "$d/f" "$name" || return
+    done
+    [ -z "$c" ] || put "$d/pl" "$pl"
+  }
+  until [ -e "$d/done" ]; do
+    sweep 0 || { kill $f; exit 1; }
+    sleep 0.1
+  done
+  read -r rc <"$d/done"
+  sweep 1
+) &
+s=$!
+wait $f
+r=$? f=
+echo $r >"$d/done"
+# A failed sweep means the receiver is gone: a stop, as is SIGPIPE on the trailer, which would
+# otherwise skip settle and the cleanup.
+trap '' PIPE
+wait $s && printf 'FFSHIP X %s\n' $r
+settle
+EOF
+
+# Jellyfin side: this process is the one Jellyfin holds and the only writer into the transcode
+# dir, so nothing writes after Kill(); the worker ends through feed. Each file is written under a
+# name Jellyfin's listings ignore and renamed into place.
+IFS= read -r -d '' receiver <<'EOF'
+use strict;
+my ($dir, $base, @ssh) = @ARGV;
+my $tmp = "$dir/$base.ship";
+sub done { unlink $tmp; exit $_[0] }
+sub fail { print STDERR "ffmpeg-wrapper: @_\n"; done(1) }
+$SIG{$_} = sub { done(143) } for qw(TERM INT HUP);
+my $pid;
+# Jellyfin's q (from keys): stop now. Ending ssh closes the session, and the worker kills ffmpeg.
+$SIG{USR1} = sub { kill 'TERM', $pid if $pid; done(0) };
+pipe(my $r, my $w) or fail("pipe: $!");
+$pid = fork() // fail("fork: $!");
+if (!$pid) { open(STDOUT, ">&", $w) or die "$!\n"; exec(@ssh) or die "$ssh[0]: $!\n" }
+close $w; close STDIN; binmode $r;
+while (defined(my $h = <$r>)) {
+  if ($h =~ /^FFSHIP X (\d+)\n\z/) { done($1) }
+  elsif ($h =~ m{^FFSHIP F (\d+) ([^./\s][^/\s]*)\n\z}) {
+    my ($n, $name) = ($1, $2);
+    open(my $o, ">:raw", $tmp) or fail("$tmp: $!");
+    while ($n > 0) {
+      my $k = read($r, my $buf, $n < 1048576 ? $n : 1048576) or fail("short record for $name");
+      print $o $buf or fail("$tmp: $!");
+      $n -= $k;
+    }
+    close $o or fail("$tmp: $!");
+    rename($tmp, "$dir/$name") or fail("$name: $!");
+  }
+  else { fail("bad record from the worker") }
+}
+waitpid($pid, 0);
+done(($? >> 8) || 1);
+EOF
+
+rcmd="sh -c"
+qadd rcmd "$relay"
+rcmd+=" sh"
+if [ "$ship" = 1 ]; then
+  rcmd+=" sh -c"
+  qadd rcmd "$shipper"
+  rcmd+=" sh"
+  qadd rcmd "$shipdir" "${pl%/*}" "${pl##*/}"
+fi
+rcmd+=" env"
+qadd rcmd "TMPDIR=$tmpdir" "$remote/$self" "$@"
+
+# Keeps ssh's stdin open exactly as long as $$ (after exec: ssh or the receiver) lives, so the
+# relay sees EOF only when the client dies, not when a caller closes stdin early (Jellyfin's "?q"
+# key check) or never had one. <&0: a background job's stdin is /dev/null otherwise.
+feed() { $reader <&0 & while kill -0 $$ 2>/dev/null; do sleep 1; done; kill $! 2>/dev/null; }
+reader="cat"
+# A shipping job's q (Jellyfin's stop) also tells the receiver to quit without the tail. q still
+# goes to ffmpeg: before perl handles USR1 (ignored until then), the job ends as before.
+keys() { while IFS= read -r -n1 -d '' c; do printf %s "$c"; [ "$c" = q ] && kill -USR1 $$; done; }
+
+# exec: Jellyfin's Kill() must hit ssh (or the receiver) itself.
+cmd=("$ssh" "${sshopts[@]}" "$target" "$rcmd")
+if [ "$ship" = 1 ]; then
+  base=${pl##*/}
+  cmd=(perl -e "$receiver" -- "${pl%/*}" "${base%.m3u8}" "${cmd[@]}")
+  reader=keys
+  trap '' USR1
+fi
+if [ "$special" = 1 ]; then
+  exec "${cmd[@]}" < <(feed 2>/dev/null)
+else
+  exec "${cmd[@]}" < <(feed 2>/dev/null) 1>&2
+fi

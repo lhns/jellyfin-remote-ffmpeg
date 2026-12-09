@@ -1,0 +1,740 @@
+"""ffmpeg-wrapper: probe-size rewrite for HLS transcodes only, over the SSH and the local path;
+segment shipping, with an ssh stub that runs the remote command locally and a fake ffmpeg."""
+import os
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+WRAPPER = os.path.join(os.path.dirname(__file__), "..", "ffmpeg-wrapper")
+BASH = shutil.which("bash")
+
+# Records argv, NUL-separated, to $OUT.
+STUB = '#!/bin/sh\nprintf "%s\\0" "$@" > "$OUT"\n'
+# The preflight (-version) succeeds without recording; the real call is recorded.
+# A shipping call also gets the receiver's trailer, so it exits 0.
+SSH_STUB = ('#!/bin/sh\ncase "$*" in *" -version") exit 0;; esac\nprintf "%s\\0" "$@" > "$OUT"\n'
+            'case "$*" in *FFSHIP*) echo "FFSHIP X 0";; esac\n')
+
+HLS = ["-analyzeduration", "200M", "-probesize", "1G", "-i", "file:/media/a.mkv",
+       "-f", "hls", "-hls_time", "6", "/cache/transcodes/x.m3u8"]
+HLS_REWRITTEN = ["-analyzeduration", "5M", "-probesize", "50M"] + HLS[4:]
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class Wrapper(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.out = os.path.join(self.d, "out")
+        self.ssh = self.stub("ssh", SSH_STUB)
+        os.makedirs(os.path.join(self.d, "local"))
+        for n in ("ffmpeg", "ffprobe"):
+            self.stub(os.path.join("local", n), STUB)
+            shutil.copy(WRAPPER, os.path.join(self.d, n))
+
+    def stub(self, name, body):
+        p = os.path.join(self.d, name)
+        with open(p, "w", newline="\n") as f:
+            f.write(body)
+        os.chmod(p, os.stat(p).st_mode | stat.S_IEXEC)
+        return p
+
+    def run_wrapper(self, self_name, args, remote=True, ssh_up=True):
+        env = dict(os.environ, OUT=self.out, FFMPEG_SSH_BIN=self.ssh,
+                   FFMPEG_SSH_TMPDIR=os.path.join(self.d, "tmp"),
+                   FFMPEG_SSH_LOCAL=os.path.join(self.d, "local"),
+                   FFMPEG_SSH_REMOTE="/remote")
+        env.pop("FFMPEG_SSH_WORKER", None)
+        if remote:
+            env["FFMPEG_SSH_WORKER"] = "worker:22"
+        subprocess.run([BASH, os.path.join(self.d, self_name), *args], env=env, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        with open(self.out, "rb") as f:
+            got = f.read().decode().split("\0")[:-1]
+        if remote and ssh_up:  # the remote command line is the last ssh argument
+            got = shlex.split(got[-1])
+            got = got[got.index("/remote/" + self_name) + 1:]
+        return got
+
+    def test_hls_transcode_rewritten(self):
+        self.assertEqual(self.run_wrapper("ffmpeg", HLS), HLS_REWRITTEN)
+
+    def test_hls_detected_by_playlist_name_only(self):
+        args = [a for a in HLS if a not in ("-f", "hls")]
+        self.assertEqual(self.run_wrapper("ffmpeg", args), [
+            "-analyzeduration", "5M", "-probesize", "50M"] + args[4:])
+
+    def test_m3u8_input_is_not_hls_output(self):
+        args = ["-analyzeduration", "200M", "-probesize", "1G", "-i", "http://x/in.m3u8", "-f", "mp4", "/cache/o.mp4"]
+        self.assertEqual(self.run_wrapper("ffmpeg", args), args)
+
+    def test_ffprobe_unchanged(self):
+        args = ["-analyzeduration", "200M", "-probesize", "1G", "-print_format", "json", "/media/a.mkv"]
+        self.assertEqual(self.run_wrapper("ffprobe", args), args)
+
+    def test_ffprobe_with_m3u8_unchanged(self):
+        self.assertEqual(self.run_wrapper("ffprobe", HLS), HLS)
+
+    def test_subtitle_extract_unchanged(self):
+        args = ["-analyzeduration", "200M", "-probesize", "1G", "-i", "file:/media/a.mkv",
+                "-map", "0:s:0", "-f", "ass", "/cache/s.ass"]
+        self.assertEqual(self.run_wrapper("ffmpeg", args), args)
+
+    def test_capability_flag_unchanged(self):
+        self.assertEqual(self.run_wrapper("ffmpeg", ["-version"]), ["-version"])
+
+    def test_odd_arguments_survive(self):
+        args = HLS + ["it's a file", "'", "''", "*.glob", r"back\slash", "trail\\", "new\nline", "", "$HOME"]
+        self.assertEqual(self.run_wrapper("ffmpeg", args), HLS_REWRITTEN + args[len(HLS):])
+
+    def test_local_fallback_rewrites(self):
+        self.assertEqual(self.run_wrapper("ffmpeg", HLS, remote=False), HLS_REWRITTEN)
+
+    def test_hung_preflight_falls_back(self):
+        # A ControlMaster whose worker stopped answering: the pre-flight hangs, CPU within 3 s.
+        self.ssh = self.stub("ssh_hung", '#!/bin/sh\ncase "$*" in *" -version") sleep 20;; esac\nexit 1\n')
+        t = time.time()
+        self.assertEqual(self.run_wrapper("ffmpeg", HLS, ssh_up=False), HLS_REWRITTEN)
+        self.assertLess(time.time() - t, 8)
+
+    def test_failed_preflight_falls_back_and_rewrites(self):
+        self.ssh = self.stub("ssh_down", "#!/bin/sh\nexit 1\n")
+        self.assertEqual(self.run_wrapper("ffmpeg", HLS, ssh_up=False), HLS_REWRITTEN)
+
+    def test_local_fallback_leaves_others(self):
+        args = ["-analyzeduration", "200M", "-probesize", "1G", "/media/a.mkv"]
+        self.assertEqual(self.run_wrapper("ffprobe", args, remote=False), args)
+
+    def stdio(self, args, remote=True):
+        # The fake remote ffmpeg writes known bytes to its stdout and a marker to stderr.
+        self.ssh = self.stub("ssh_out", '#!/bin/sh\ncase "$*" in *" -version") exit 0;; esac\n'
+                             'printf FRAMES; printf ERR >&2\n')
+        self.stub(os.path.join("local", "ffmpeg"), '#!/bin/sh\nprintf FRAMES; printf ERR >&2\n')
+        env = dict(os.environ, FFMPEG_SSH_BIN=self.ssh, FFMPEG_SSH_TMPDIR=os.path.join(self.d, "tmp"),
+                   FFMPEG_SSH_LOCAL=os.path.join(self.d, "local"), FFMPEG_SSH_REMOTE="/remote")
+        env.pop("FFMPEG_SSH_WORKER", None)
+        if remote:
+            env["FFMPEG_SSH_WORKER"] = "worker:22"
+        # Files, not pipes: the wrapper's background stdin feeder can outlive it and would hold a pipe open.
+        with open(os.path.join(self.d, "o"), "wb") as o, open(os.path.join(self.d, "e"), "wb") as e:
+            subprocess.run([BASH, os.path.join(self.d, "ffmpeg"), *args], env=env, check=True,
+                           stdin=subprocess.DEVNULL, stdout=o, stderr=e, timeout=30)
+        with open(os.path.join(self.d, "o"), "rb") as o, open(os.path.join(self.d, "e"), "rb") as e:
+            return o.read(), e.read()
+
+    def test_stdout_output_stays_on_stdout(self):
+        base = ["-hide_banner", "-skip_frame", "nokey", "-i", "file:/media/a.mkv", "-an", "-vf",
+                "format=yuv420p,showinfo@id=checksum=0"]
+        for remote in (True, False):
+            for tail in (["-f", "rawvideo", "-"], ["-f", "rawvideo", "pipe:1"], ["-f", "rawvideo", "pipe:"]):
+                with self.subTest(remote=remote, tail=tail):
+                    self.assertEqual(self.stdio(base + tail, remote), (b"FRAMES", b"ERR"))
+
+    def test_file_output_stdout_goes_to_stderr(self):
+        out, err = self.stdio(["-i", "file:/media/a.mkv", "-f", "mp4", "/cache/o.mp4"])
+        self.assertEqual((out, sorted(err)), (b"", sorted(b"FRAMESERR")))
+
+
+# The remote command runs locally in its own session, as sshd would run it.
+SSH_EXEC = '#!/bin/sh\nfor a; do last=$a; done\ncase "$last" in -version) exit 0;; esac\nexec setsid -w sh -c "$last"\n'
+# The same over a link of about 1 MB/s, so a transfer takes a while.
+SSH_SLOW = ('#!/bin/sh\nfor a; do last=$a; done\ncase "$last" in -version) exit 0;; esac\n'
+            'setsid -w sh -c "$last" | perl -e \'$|=1; while (sysread(STDIN, $b, 65536)) '
+            '{ print $b; select(undef, undef, undef, 0.06) }\'\n')
+
+# Playlist names as Jellyfin's: hashes, which no other argument contains.
+X, Y = "0123456789abcdef", "fedcba9876543210"
+
+# hlsenc's file handling with temp_file: the init file in place and before the first segment,
+# segments and the playlist via .tmp + rename, the vod playlist at the end. q finishes the current
+# segment, p/u pause before the next one. Writes a copy of every file to $FAKE_COPY. With
+# FAKE_TRUNC a q cuts the segment being written and renames it into place, as ffmpeg's trailer
+# does. A whole segment ends in #WHOLE#, which the fake ffprobe reads as 3.003 s of video.
+FAKE_FFMPEG = r'''#!/usr/bin/env python3
+import os, random, sys, threading, time
+WHOLE = b"#WHOLE#"
+a = sys.argv[1:]
+with open(os.environ["FAKE_PID"], "w") as f:
+    f.write(str(os.getpid()))
+with open(os.environ["FAKE_ARGV"], "w") as f:
+    f.write("\0".join(a))
+opt = lambda k: a[a.index(k) + 1] if k in a else None
+pl, pat, init = a[-1], opt("-hls_segment_filename"), opt("-hls_fmp4_init_filename")
+tf = "temp_file" in (opt("-hls_flags") or "")
+n, delay = int(os.environ["FAKE_SEGMENTS"]), float(os.environ["FAKE_DELAY"])
+quit, run = threading.Event(), threading.Event()
+run.set()
+def keys():
+    while True:
+        c = os.read(0, 1)
+        if not c:
+            return
+        if c == b"q":
+            quit.set(); run.set()
+        elif c == b"p":
+            run.clear()
+        elif c == b"u":
+            run.set()
+threading.Thread(target=keys, daemon=True).start()
+rnd = random.Random(os.environ["FAKE_SEED"])
+def write(path, data, temp):
+    t = path + ".tmp" if temp else path
+    with open(t, "wb") as f:
+        f.write(data[:len(data) // 2]); f.flush()
+        cut = lambda: temp and quit.is_set() and os.environ.get("FAKE_TRUNC")
+        end = time.time() + delay
+        while time.time() < end and not cut():
+            time.sleep(0.01)
+        if cut():
+            data = data[:len(data) // 2]
+        else:
+            f.write(data[len(data) // 2:])
+    if temp:
+        os.rename(t, path)
+    with open(os.path.join(os.environ["FAKE_COPY"], os.path.basename(path)), "wb") as f:
+        f.write(data)
+d = os.path.dirname(pl)
+if init:
+    write(os.path.join(d, init), rnd.randbytes(1500), False)
+names, i = [], int(opt("-start_number"))
+while (n < 0 or len(names) < n) and not quit.is_set():
+    run.wait()
+    name = pat.replace("%d", str(i))
+    data = rnd.randbytes(rnd.randrange(100000, 1500000)) + WHOLE
+    if os.environ.get("FAKE_SHORT_LAST") and len(names) == n - 1:
+        data = data[:len(data) // 2]  # media ends mid-segment
+    write(name, data, tf)
+    names.append(os.path.basename(name)); i += 1
+text = "#EXTM3U\n" + "".join("#EXTINF:3.0,\n%s\n" % x for x in names) + "#EXT-X-ENDLIST\n"
+write(pl, text.encode(), tf)
+sys.exit(int(os.environ.get("FAKE_RC", "0")))
+'''
+# Video packet durations of init + one segment: 72 frames if whole, 36 if cut.
+# Leaves $FAKE_PROBED behind; sleeps $FAKE_PROBE_SLEEP first.
+FAKE_FFPROBE = r'''#!/bin/sh
+for a; do f=$a; done
+[ -z "$FAKE_PROBED" ] || : >>"$FAKE_PROBED"
+sleep "${FAKE_PROBE_SLEEP:-0}"
+n=36; [ "$(tail -c 7 "$f")" = "#WHOLE#" ] && n=72
+i=0; while [ $i -lt $n ]; do echo 0.041708; i=$((i + 1)); done
+'''
+
+
+@unittest.skipUnless(BASH and shutil.which("perl") and shutil.which("setsid") and sys.platform != "win32",
+                     "needs bash, perl, setsid")
+class Shipping(unittest.TestCase):
+    """The transcode dir sees only the receiver's writes, ordered and bounded by its PID."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.t = self.mk("transcodes")
+        self.ship = os.path.join(self.d, "ship")
+        self.copy = self.mk("copy")
+        self.ssh = self.exe("ssh", SSH_EXEC)
+        self.mk("remote")
+        self.exe("remote/ffmpeg", FAKE_FFMPEG)
+        self.exe("remote/ffprobe", FAKE_FFPROBE)
+        self.wrapper = os.path.join(self.d, "ffmpeg")
+        shutil.copy(WRAPPER, self.wrapper)
+        self.procs = []
+        self.addCleanup(self.reap)
+
+    def mk(self, name):
+        p = os.path.join(self.d, name)
+        os.makedirs(p)
+        return p
+
+    def exe(self, name, body):
+        p = os.path.join(self.d, name)
+        with open(p, "w", newline="\n") as f:
+            f.write(body)
+        os.chmod(p, os.stat(p).st_mode | stat.S_IEXEC)
+        return p
+
+    def reap(self):
+        for p in self.procs:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+            p.stdin.close()
+        if os.path.exists(os.path.join(self.d, "fake.pid")):
+            try:
+                os.kill(self.fake_pid(), signal.SIGKILL)
+            except OSError:
+                pass
+
+    def start(self, segments, delay=0.0, rc=0, start=0, seed="a", fmp4=True, name="x",
+              inp="file:/media/a.mkv", ss=(), extra=(), env=None):
+        ext = "mp4" if fmp4 else "ts"
+        args = ["-analyzeduration", "200M", "-probesize", "1G", *ss, "-i", inp, *extra,
+                "-f", "hls", "-hls_time", "3"]
+        if fmp4:
+            args += ["-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", name + "-1.mp4"]
+        args += ["-start_number", str(start), "-hls_segment_filename", "%s/%s%%d.%s" % (self.t, name, ext),
+                 "-hls_playlist_type", "vod", "-hls_list_size", "0", "-y", "%s/%s.m3u8" % (self.t, name)]
+        env = dict(os.environ, FFMPEG_SSH_BIN=self.ssh, FFMPEG_SSH_WORKER="worker:22",
+                   FFMPEG_SSH_TMPDIR=os.path.join(self.t, "tmp"), FFMPEG_SSH_SHIPDIR=self.ship,
+                   FFMPEG_SSH_REMOTE=os.path.join(self.d, "remote"),
+                   FFMPEG_SSH_LOCAL=os.path.join(self.d, "nolocal"),
+                   FAKE_PID=os.path.join(self.d, "fake.pid"), FAKE_ARGV=os.path.join(self.d, "fake.argv"),
+                   FAKE_COPY=self.copy, FAKE_SEGMENTS=str(segments), FAKE_DELAY=str(delay),
+                   FAKE_RC=str(rc), FAKE_SEED=seed, **(env or {}))
+        # Like Jellyfin: stdin a pipe held open, its own process (group) for Kill().
+        p = subprocess.Popen([BASH, self.wrapper, *args], env=env, stdin=subprocess.PIPE,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        self.procs.append(p)
+        return p
+
+    def key(self, p, k):
+        p.stdin.write(k)
+        p.stdin.flush()
+
+    def fake_pid(self):
+        with open(os.path.join(self.d, "fake.pid")) as f:
+            return int(f.read())
+
+    def files(self):
+        return sorted(f for f in os.listdir(self.t) if os.path.isfile(os.path.join(self.t, f)))
+
+    def snap(self):
+        return {f: (os.stat(os.path.join(self.t, f)).st_size, os.stat(os.path.join(self.t, f)).st_mtime_ns)
+                for f in self.files()}
+
+    def content(self, d, f):
+        with open(os.path.join(d, f), "rb") as h:
+            return h.read()
+
+    def wait_for(self, cond, timeout=20):
+        end = time.time() + timeout
+        while time.time() < end:
+            if cond():
+                return
+            time.sleep(0.02)
+        self.fail("timed out")
+
+    def segments(self):
+        return [f for f in self.files() if f.startswith("x") and f.endswith(".mp4") and f != "x-1.mp4"]
+
+    def assert_shipped_as_written(self):
+        for f in self.files():
+            self.assertEqual(self.content(self.t, f), self.content(self.copy, f), f)
+
+    def assert_worker_clean(self):
+        # The job dir goes first; staging after the stop's settle.
+        ic = os.path.join(self.ship, "init", "v2")
+        self.wait_for(lambda: not [x for x in os.listdir(self.ship) if x != "init"] and not
+                      [x for x in (os.listdir(ic) if os.path.isdir(ic) else []) if x.startswith(".")],
+                      timeout=10)
+
+    def assert_fake_gone(self):
+        def gone():
+            try:
+                os.kill(self.fake_pid(), 0)
+            except OSError:
+                return True
+        self.wait_for(gone, timeout=10)
+
+    def test_natural_end_fmp4(self):
+        p = self.start(segments=5, delay=0.05, rc=3)
+        self.assertEqual(p.wait(timeout=60), 3)
+        # Present when the PID exits, identical to what ffmpeg wrote, nothing else.
+        self.assertEqual(self.files(), sorted(os.listdir(self.copy)))
+        self.assertEqual(len(self.segments()), 5)
+        self.assert_shipped_as_written()
+        self.assert_worker_clean()
+
+    def test_natural_end_ts(self):
+        p = self.start(segments=3, delay=0.05, fmp4=False)
+        self.assertEqual(p.wait(timeout=60), 0)
+        self.assertEqual(self.files(), ["x.m3u8", "x0.ts", "x1.ts", "x2.ts"])
+        self.assert_shipped_as_written()
+
+    def test_worker_writes_only_its_own_dir(self):
+        self.start(segments=1).wait(timeout=60)
+        with open(os.path.join(self.d, "fake.argv")) as f:
+            a = f.read().split("\0")
+        out = os.path.join(self.ship, "")
+        self.assertTrue(a[-1].startswith(out) and a[-1].endswith("/out/x.m3u8"), a[-1])
+        seg = a[a.index("-hls_segment_filename") + 1]
+        self.assertTrue(seg.startswith(out) and seg.endswith("/out/x%d.mp4"), seg)
+        self.assertEqual(a[a.index("-hls_flags") + 1], "temp_file")
+        self.assertEqual(a[a.index("-i") + 1], "file:/media/a.mkv")
+        self.assertEqual(a[a.index("-hls_fmp4_init_filename") + 1], "x-1.mp4")
+
+    def numbered_segments(self):
+        return {f: v for f, v in self.snap().items() if f.startswith("x") and f[1:-4].isdigit()}
+
+    def stop_mid_stream(self, how):
+        p = self.start(segments=-1, delay=0.15)
+        self.wait_for(lambda: len(self.segments()) >= 3)
+        if how == "q":
+            self.key(p, b"q\n")
+        else:
+            os.kill(p.pid, signal.SIGKILL)
+        rc = p.wait(timeout=30)
+        before = self.snap()
+        time.sleep(5)
+        self.assertEqual(self.snap(), before)
+        self.assert_fake_gone()
+        self.assert_worker_clean()
+        return rc
+
+    def test_q_mid_stream(self):
+        self.assertEqual(self.stop_mid_stream("q"), 0)
+        # No tail: ffmpeg's final playlist, written after its last segment, never arrives.
+        self.assertNotIn("x.m3u8", self.files())
+        self.assertNotIn("x.ship", self.files())
+        self.assert_shipped_as_written()
+
+    def test_q_during_transfer(self):
+        self.ssh = self.exe("ssh_slow", SSH_SLOW)
+        p = self.start(segments=-1, delay=0.2)
+        self.wait_for(lambda: len(self.segments()) >= 1 and "x.ship" in self.files())
+        self.key(p, b"q\n")
+        t = time.time()
+        self.assertEqual(p.wait(timeout=30), 0)
+        self.assertLess(time.time() - t, 1)
+        before = self.snap()
+        time.sleep(3)
+        self.assertEqual(self.snap(), before)
+        self.assertNotIn("x.ship", self.files())
+        self.assert_shipped_as_written()
+        self.assert_fake_gone()
+        self.assert_worker_clean()
+
+    def test_q_at_launch(self):
+        # Before the receiver handles it, a q takes the old path: ffmpeg ends, the tail ships.
+        p = self.start(segments=-1, delay=0.05)
+        self.key(p, b"q\n")
+        self.assertEqual(p.wait(timeout=30), 0)
+        self.assertNotIn("x.ship", self.files())
+        self.assert_shipped_as_written()
+        self.assert_fake_gone()
+
+    def test_sigkill_mid_stream(self):
+        self.assertEqual(self.stop_mid_stream("kill"), -signal.SIGKILL)
+        # A kill during a transfer leaves x.ship (README, "Segment shipping"); all else is whole.
+        for f in self.files():
+            if f != "x.ship":
+                self.assertEqual(self.content(self.t, f), self.content(self.copy, f), f)
+
+    def test_shipper_failure_ends_ffmpeg(self):
+        p = self.start(segments=-1, delay=0.15)
+        self.wait_for(lambda: len(self.segments()) >= 2)
+        shutil.rmtree(self.ship)
+        self.assertNotEqual(p.wait(timeout=30), 0)
+        self.assert_fake_gone()
+        self.assertNotIn("x.ship", self.files())
+
+    def restart_same_name(self, how):
+        a = self.start(segments=-1, delay=0.15)
+        self.wait_for(lambda: len(self.segments()) >= 3)
+        if how == "q":
+            self.key(a, b"q\n")
+        else:
+            os.kill(a.pid, signal.SIGKILL)
+        a.wait(timeout=30)
+        before = self.numbered_segments()
+        b = self.start(segments=3, delay=0.05, start=100, seed="b")
+        self.assertEqual(b.wait(timeout=60), 0)
+        time.sleep(2)
+        self.assertEqual({f: v for f, v in self.numbered_segments().items() if int(f[1:-4]) < 100}, before)
+        self.assertEqual(sorted(f for f in self.segments() if int(f[1:-4]) >= 100),
+                         ["x100.mp4", "x101.mp4", "x102.mp4"])
+        with open(os.path.join(self.t, "x.m3u8")) as f:
+            self.assertNotIn("x0.mp4", f.read())
+
+    def test_restart_after_q_same_name(self):
+        self.restart_same_name("q")
+
+    def test_restart_after_kill_same_name(self):
+        self.restart_same_name("kill")
+
+    def test_pause_resume(self):
+        p = self.start(segments=-1, delay=0.1)
+        self.wait_for(lambda: len(self.segments()) >= 2)
+        self.key(p, b"p")
+        time.sleep(1)
+        n = len(self.segments())
+        time.sleep(1.5)
+        self.assertEqual(len(self.segments()), n)
+        self.key(p, b"u")
+        self.wait_for(lambda: len(self.segments()) > n + 1)
+        self.key(p, b"q\n")
+        self.assertEqual(p.wait(timeout=30), 0)
+
+    # Init cache: a position-0 fMP4 job replays the cached init and segments 0 and 1 first.
+    def media(self):
+        m = os.path.join(self.d, "a.mkv")
+        if not os.path.exists(m):
+            with open(m, "wb") as f:
+                f.write(b"media")
+        return "file:" + m
+
+    def job(self, name, seed, segments=4, **kw):
+        kw.setdefault("inp", self.media())
+        p = self.start(segments=segments, delay=0.05, name=name, seed=seed, **kw)
+        self.assertEqual(p.wait(timeout=60), 0)
+        self.assert_worker_clean()  # the worker settles the cache after the trailer
+
+    def entries(self):
+        ic = os.path.join(self.ship, "init", "v2")
+        return sorted(e for e in os.listdir(ic) if not e.startswith(".")) if os.path.isdir(ic) else []
+
+    def entry(self):
+        (e,) = self.entries()
+        return {n: self.content(os.path.join(self.ship, "init", "v2", e), n)
+                for n in sorted(os.listdir(os.path.join(self.ship, "init", "v2", e)))}
+
+    def triple(self, name, d=None, depth=2):
+        d = d or self.t
+        return {n: self.content(d, name + f) for n, f in
+                (("i", "-1.mp4"), ("0", "0.mp4"), ("1", "1.mp4"), ("2", "2.mp4"))[:depth + 1]}
+
+    def assert_entry(self, name, depth):
+        self.assertEqual([e[-2:] for e in self.entries()], ["." + str(depth)])
+        self.assertEqual(self.entry(), self.triple(name, self.copy, depth))
+
+    def replayed(self, src=X, dst=Y):
+        return self.triple(dst) == self.triple(src)
+
+    def ran(self, name):
+        with open(os.path.join(self.d, "fake.argv")) as f:
+            return f.read().endswith("/%s.m3u8" % name)
+
+    def test_replay(self):
+        self.job(X, "a")
+        self.assert_entry(X, 3)
+        self.job(Y, "b")
+        self.assertTrue(self.replayed())
+        self.assertTrue(self.ran(Y))  # ffmpeg still ran; its own 0, 1 and 2 were dropped
+        self.assertEqual(self.content(self.t, Y + "2.mp4"), self.content(self.t, X + "2.mp4"))
+        for n in ("3.mp4", ".m3u8"):
+            self.assertEqual(self.content(self.t, Y + n), self.content(self.copy, Y + n))
+        self.assertNotEqual(self.content(self.t, Y + "0.mp4"), self.content(self.copy, Y + "0.mp4"))
+        self.assert_worker_clean()
+
+    def test_depth_2_hit_upgrades_entry(self):
+        self.job(X, "a", segments=3)  # segment 2 is the last: not known whole
+        self.assert_entry(X, 2)
+        self.job(Y, "a")  # replays 0 and 1; its own 2 is whole once 3 exists
+        self.assertTrue(self.replayed())
+        self.assert_entry(X, 3)
+
+    def test_mismatch_on_depth_2_hit_is_not_rebuilt(self):
+        self.job(X, "a", segments=3)
+        self.assert_entry(X, 2)
+        self.job(Y, "b", segments=5)  # its own 0 and 1 differ; its 2 would make depth 3
+        self.assertTrue(self.replayed())
+        self.assertEqual(self.entries(), [])
+
+    def test_first_layout_removed(self):
+        old = os.path.join(self.ship, "init")
+        for e in ("ab" * 32, ".12345"):
+            os.makedirs(os.path.join(old, e))
+        self.job(X, "a")
+        self.assertEqual(os.listdir(old), ["v2"])
+
+    def test_no_entry_for_cut_segment_1(self):
+        # q while segment 1 is written: ffmpeg renames the cut segment into place; no entry.
+        self.stop_after_segment(0, delay=0.6, env={"FAKE_TRUNC": "1"})
+        self.assertEqual(self.entries(), [])
+
+    def stop_after_segment(self, n, extra=(), delay=0.3, env=None):
+        """q once segment n has arrived; returns the seconds from the PID's exit to a clean worker."""
+        p = self.start(segments=-1, delay=delay, name=X, inp=self.media(), extra=extra, env=env)
+        self.wait_for(lambda: X + "%d.mp4" % n in self.files())
+        self.key(p, b"q\n")
+        self.assertEqual(p.wait(timeout=30), 0)
+        t = time.time()
+        self.assert_fake_gone()
+        self.assert_worker_clean()
+        return time.time() - t
+
+    def test_stop_after_segment_1_stores_verified(self):
+        # A resume: Jellyfin stops the position-0 job right after segment 1, before segment 2
+        # (slow segments: 2 is not done when the stop reaches the worker).
+        probed = os.path.join(self.d, "probed")
+        self.stop_after_segment(1, ("-g", "72"), delay=2, env={"FAKE_PROBED": probed})
+        self.assertTrue(os.path.exists(probed))  # stored by the length check, not segment 2
+        self.assert_entry(X, 2)
+        self.job(Y, "a")
+        self.assertTrue(self.replayed())
+
+    def test_stop_with_cut_segment_1_stores_nothing(self):
+        self.stop_after_segment(0, ("-g", "72"), env={"FAKE_TRUNC": "1"})
+        self.assertEqual(self.entries(), [])
+
+    def test_stop_without_forced_keyframes_stores_nothing(self):
+        self.stop_after_segment(1, (), delay=2)
+        self.assertEqual(self.entries(), [])
+
+    def test_stop_with_long_gop_stores_nothing(self):
+        # -g 250 at -hls_time 3: a segment 3 s long need not end at a forced keyframe.
+        self.stop_after_segment(1, ("-g", "250"), delay=2)
+        self.assertEqual(self.entries(), [])
+
+    def test_stop_with_jellyfin_keyframe_expression_stores(self):
+        self.stop_after_segment(1, ("-force_key_frames:0", "expr:gte(t,n_forced*3)"), delay=2)
+        self.assertEqual(len(self.entries()), 1)
+
+    def test_stop_with_other_keyframe_expression_stores_nothing(self):
+        self.stop_after_segment(1, ("-force_key_frames:0", "expr:gte(t,n_forced*10)"), delay=2)
+        self.assertEqual(self.entries(), [])
+
+    def test_stop_with_slow_ffprobe_stays_bounded(self):
+        # The relay KILLs 5 s after its TERM; settle must not run into that.
+        self.assertLess(self.stop_after_segment(1, ("-g", "72"), 2, {"FAKE_PROBE_SLEEP": "10"}), 5)
+        self.assertEqual(self.entries(), [])
+
+    def test_stop_of_video_copy_stores_nothing(self):
+        self.stop_after_segment(1, ("-g", "72", "-c:v", "copy"), delay=2)
+        self.assertEqual(self.entries(), [])
+
+    def test_replay_matching_ffmpeg_keeps_entry(self):
+        self.job(X, "a")
+        self.job(Y, "a")
+        self.assertEqual(len(self.entries()), 1)
+
+    def test_replay_keeps_entry_when_own_segment_is_cut(self):
+        # ffmpeg's own last segment is short: not comparable, so it cannot evict.
+        self.job(X, "a")
+        self.job(Y, "a", segments=2, env={"FAKE_SHORT_LAST": "1"})
+        self.assertEqual(len(self.entries()), 1)
+
+    def test_replay_differing_from_ffmpeg_evicts_entry(self):
+        self.job(X, "a")
+        self.job(Y, "b")
+        self.assertTrue(self.replayed())
+        self.assertEqual(self.entries(), [])
+
+    def test_no_entry_for_short_media(self):
+        self.job(X, "a", segments=2)
+        self.assertEqual(self.entries(), [])
+
+    def test_two_whole_segments_store_with_keyframes(self):
+        self.job(X, "a", segments=2, extra=("-g", "72"))
+        self.assert_entry(X, 2)
+
+    def test_short_segment_1_stores_nothing(self):
+        self.job(X, "a", segments=2, extra=("-g", "72"), env={"FAKE_SHORT_LAST": "1"})
+        self.assertEqual(self.entries(), [])
+
+    def test_stale_staging_dir_not_reused(self):
+        # Junk staging dirs for the PIDs a shipper may get next: none may leak into the entry.
+        ic = os.path.join(self.ship, "init", "v2")
+        for pid in range(os.getpid(), os.getpid() + 400):
+            os.makedirs(os.path.join(ic, ".%d" % pid))
+            for n in ("i", "0", "1"):
+                with open(os.path.join(ic, ".%d" % pid, n), "wb") as f:
+                    f.write(b"junk")
+        p = self.start(segments=4, delay=0.05, name=X, inp=self.media())
+        self.assertEqual(p.wait(timeout=60), 0)
+        self.wait_for(lambda: not [x for x in os.listdir(self.ship) if x != "init"])
+        self.assert_entry(X, 3)
+
+    def test_concurrent_misses_one_entry(self):
+        ps = [self.start(segments=4, delay=0.05, name=n, seed=s, inp=self.media())
+              for n, s in ((X, "a"), (Y, "b"))]
+        for p in ps:
+            self.assertEqual(p.wait(timeout=60), 0)
+        self.assertIn(self.entry(), (self.triple(X, self.copy, 3), self.triple(Y, self.copy, 3)))
+
+    def test_eviction_over_budget(self):
+        ic = os.path.join(self.ship, "init", "v2")
+        for k, age in (("old1", 300), ("old2", 200), ("old3", 100)):
+            os.makedirs(os.path.join(ic, k))
+            with open(os.path.join(ic, k, "i"), "wb") as f:
+                f.truncate(900 << 20)  # sparse: counted by apparent size
+            os.utime(os.path.join(ic, k), (time.time() - age, time.time() - age))
+        self.job(X, "a")
+        self.wait_for(lambda: len(self.entries()) == 3)
+        self.assertNotIn("old1", self.entries())
+        self.assertIn("old3", self.entries())
+
+    def test_eviction_during_replay(self):
+        self.job(X, "a")
+        (e,) = self.entries()
+        self.ssh = self.exe("ssh_slow", SSH_SLOW)
+        p = self.start(segments=3, delay=0.05, name=Y, seed="b", inp=self.media())
+        self.wait_for(lambda: Y + ".ship" in self.files())
+        shutil.rmtree(os.path.join(self.ship, "init", "v2", e))
+        self.assertEqual(p.wait(timeout=60), 0)
+        self.assertTrue(self.replayed())
+
+    def no_replay(self, **kw):
+        self.job(X, "a")
+        self.job(Y, "b", **kw)
+        self.assertNotEqual(self.content(self.t, Y + "0.mp4"), self.content(self.t, X + "0.mp4"))
+
+    def test_no_replay_with_ss(self):
+        self.no_replay(ss=("-ss", "10"))
+        self.assertEqual(len(self.entries()), 1)  # and nothing staged from the -ss job
+
+    def test_no_replay_after_input_change(self):
+        self.job(X, "a")
+        os.utime(self.media()[5:], (1, 1))
+        self.job(Y, "b")
+        self.assertFalse(self.replayed())
+
+    def test_no_replay_with_other_bitrate(self):
+        self.job(X, "a", extra=("-b:v", "1M"))
+        self.job(Y, "b", extra=("-b:v", "2M"))
+        self.assertFalse(self.replayed())
+
+    def test_no_replay_after_ffmpeg_change(self):
+        self.job(X, "a")
+        os.utime(os.path.join(self.d, "remote", "ffmpeg"), (1, 1))
+        self.job(Y, "b")
+        self.assertFalse(self.replayed())
+
+    def test_no_cache_for_ts_or_non_file_input(self):
+        self.job(X, "a", fmp4=False)
+        self.job(Y, "b", inp="file:" + self.d)  # a directory
+        self.assertEqual(self.entries(), [])
+
+    def test_keys_before_ffmpeg_starts_reach_it(self):
+        # Sent while the worker replays: they wait in the pipe until ffmpeg starts.
+        self.job(X, "a")
+        p = self.start(segments=-1, delay=0.05, name=Y, seed="b", inp=self.media())
+        self.key(p, b"p")
+        self.wait_for(lambda: Y + "2.mp4" in self.files())  # the depth-3 replay's last file
+        time.sleep(2)
+        self.assertNotIn(Y + "3.mp4", self.files())
+        self.key(p, b"u")
+        self.wait_for(lambda: Y + "3.mp4" in self.files())
+        self.key(p, b"q\n")
+        self.assertEqual(p.wait(timeout=30), 0)
+
+    def test_q_during_replay(self):
+        self.job(X, "a")
+        entry = self.entry()
+        self.ssh = self.exe("ssh_slow", SSH_SLOW)
+        p = self.start(segments=-1, delay=0.05, name=Y, seed="b", inp=self.media())
+        self.wait_for(lambda: Y + ".ship" in self.files())
+        self.key(p, b"q\n")
+        t = time.time()
+        self.assertEqual(p.wait(timeout=30), 0)
+        self.assertLess(time.time() - t, 1)
+        before = self.snap()
+        time.sleep(3)
+        self.assertEqual(self.snap(), before)
+        names = [f for f in self.files() if f.startswith(Y)]
+        self.assertNotIn(Y + ".ship", names)
+        self.assertNotIn(Y + "2.mp4", names)
+        for n in names:  # whatever landed is a whole replayed file
+            self.assertIn(self.content(self.t, n), entry.values())
+        self.assert_fake_gone()
+        self.assert_worker_clean()
+        self.assertEqual(self.entry(), entry)
+
+
+if __name__ == "__main__":
+    unittest.main()
