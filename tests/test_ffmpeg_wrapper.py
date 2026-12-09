@@ -141,6 +141,44 @@ class Wrapper(unittest.TestCase):
         self.assertEqual((out, sorted(err)), (b"", sorted(b"FRAMESERR")))
 
 
+# Like ssh, the pre-flight reads the caller's stdin unless given -n; the real call runs the remote
+# command locally. The remote ffmpeg records the first two bytes its stdin delivers.
+SSH_STDIN = ('#!/bin/sh\nfor a; do last=$a; done\n'
+             'case "$last" in -version) case " $* " in *" -n "*) ;; *) head -c 2 >/dev/null;; esac; exit 0;; esac\n'
+             'exec setsid -w sh -c "$last"\n')
+KEYS_FFMPEG = '#!/bin/sh\ntimeout 5 head -c 2 >"$KEYS"\n'
+
+
+@unittest.skipUnless(BASH and shutil.which("setsid") and sys.platform != "win32", "needs bash, setsid")
+class Preflight(unittest.TestCase):
+    def test_preflight_leaves_stdin_to_the_call(self):
+        # Jellyfin's pause-key check writes "?q" at once and reads the answer; a pre-flight that
+        # takes it leaves throttling off.
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        for name, body in (("ssh", SSH_STDIN), ("remote/ffmpeg", KEYS_FFMPEG)):
+            path = os.path.join(d, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", newline="\n") as f:
+                f.write(body)
+            os.chmod(path, 0o755)
+        wrapper = os.path.join(d, "ffmpeg")
+        shutil.copy(WRAPPER, wrapper)
+        keys = os.path.join(d, "keys")
+        env = dict(os.environ, FFMPEG_SSH_BIN=os.path.join(d, "ssh"), FFMPEG_SSH_WORKER="worker:22",
+                   FFMPEG_SSH_TMPDIR=os.path.join(d, "tmp"), FFMPEG_SSH_REMOTE=os.path.join(d, "remote"),
+                   FFMPEG_SSH_LOCAL=os.path.join(d, "nolocal"), KEYS=keys)
+        p = subprocess.Popen([BASH, wrapper, "-i", "file:/media/a.mkv", "-f", "mp4", os.path.join(d, "o.mp4")],
+                             env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        p.stdin.write(b"?q")
+        p.stdin.flush()
+        p.wait(timeout=30)
+        p.stdin.close()
+        with open(keys, "rb") as f:
+            self.assertEqual(f.read(), b"?q")
+
+
 # The remote command runs locally in its own session, as sshd would run it.
 SSH_EXEC = '#!/bin/sh\nfor a; do last=$a; done\ncase "$last" in -version) exit 0;; esac\nexec setsid -w sh -c "$last"\n'
 # The same over a link of about 1 MB/s, so a transfer takes a while.
