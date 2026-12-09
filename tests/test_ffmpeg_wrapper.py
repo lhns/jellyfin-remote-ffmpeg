@@ -1,5 +1,5 @@
-"""ffmpeg-wrapper: probe-size rewrite for HLS transcodes only, over the SSH and the local path;
-segment shipping, with an ssh stub that runs the remote command locally and a fake ffmpeg."""
+"""ffmpeg-wrapper: argument rewrite, pre-flight fallback, stdout routing, segment shipping and the
+init cache, with an ssh stub that runs the remote command locally and a fake ffmpeg."""
 import os
 import shlex
 import shutil
@@ -11,7 +11,7 @@ import tempfile
 import time
 import unittest
 
-WRAPPER = os.path.join(os.path.dirname(__file__), "..", "ffmpeg-wrapper")
+WRAPPER = os.path.join(os.path.dirname(__file__), "..", "wrapper", "ffmpeg-wrapper")
 BASH = shutil.which("bash")
 
 # Records argv, NUL-separated, to $OUT.

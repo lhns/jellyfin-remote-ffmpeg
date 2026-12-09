@@ -1,4 +1,6 @@
 #!/bin/bash
+# Jellyfin's ffmpeg and ffprobe: runs the real binary on a worker over SSH, or the local one when
+# no worker is set or reachable (README.md).
 set -u
 self=${0##*/}                                           # ffmpeg | ffprobe
 worker=${FFMPEG_SSH_WORKER:-}
@@ -10,9 +12,8 @@ tmpdir=${FFMPEG_SSH_TMPDIR:-/cache/transcodes/tmp}
 shipdir=${FFMPEG_SSH_SHIPDIR:-/var/cache/ffmpeg-ship}   # on the worker
 ssh=${FFMPEG_SSH_BIN:-/opt/ssh-ffmpeg/bin/ssh}
 
-# The initContainer used to mkdir this; there is no initContainer any more. Jellyfin's own
-# TMPDIR points here too, and a missing transcode tmpdir fails the transcode rather than falling
-# back, so it is created on the way past.
+# Jellyfin's TMPDIR points here too; a missing transcode tmpdir fails the transcode instead of
+# falling back.
 mkdir -p "$tmpdir" 2>/dev/null || true
 
 # Playback transcodes only (ffmpeg writing HLS): Jellyfin's analyzeduration/probesize make ffmpeg
@@ -46,7 +47,8 @@ run_local() { exec "$localdir/$self" "$@"; }           # CPU fallback
 
 host=${worker%%:*}
 port=${worker##*:}
-# No -t: stdin is a pipe, so it never allocated a pty, and a pty would mangle ffprobe's stdout.
+# No -t: a pty would mangle ffprobe's stdout. ControlPersist keeps the master, and its handshake,
+# for the next call; every call of the pod, playback bytes included, shares it (README.md).
 sshopts=(-q
   -o ConnectTimeout=1 -o ConnectionAttempts=1
   -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
@@ -56,8 +58,8 @@ sshopts=(-q
 [ "$port" != "$worker" ] && sshopts+=(-p "$port")
 target="$user@$host"
 
-# Pre-flight reachability (rffmpeg marks a host bad on any non-zero and falls
-# back to local); also warms the ControlMaster the real call reuses. ~1s.
+# Pre-flight on every call, no stored host state: any failure runs the local binary. Also warms
+# the ControlMaster the real call reuses.
 # -n: without it this ssh eats stdin meant for the real call, e.g. the "?q" of Jellyfin's
 # pause-key check, which then finds no "p" key and never throttles.
 # timeout: through a ControlMaster whose worker stopped answering, ConnectTimeout never applies.
@@ -81,7 +83,8 @@ qadd() {
 
 # On a dropped session sshd kills nothing (no pty) and ffmpeg ignores stdin EOF and SIGPIPE, so
 # ffmpeg reads stdin through this relay: EOF there means the client died (see feed), and the relay
-# kills the session's process group. cat passes q/p/u unbuffered.
+# kills the session's process group. cat passes q/p/u unbuffered. The 5 s from TERM to KILL bound
+# the shipper's stop path (settle, cleanup): shortening it skips them.
 # shellcheck disable=SC2016  # expands on the worker
 relay='exec 4<&0
 d=$(mktemp -d) && mkfifo "$d/in" || exec "$@"
@@ -159,7 +162,7 @@ ${a#file:}"
     -g|-g:v|-g:v:0) case $a in ''|*[!0-9]*) ;; *) kg=$a;; esac;;
     -force_key_frames|-force_key_frames:*) kx=$a;;
   esac
-  [ $i = "$argc" ] && [ -z "$tf" ] && set -- "$@" -hls_flags temp_file
+  [ $i = "$argc" ] && [ -z "$tf" ] && set -- "$@" -hls_flags temp_file   # before the output
   set -- "$@" "$a"
   p=$a
 done
