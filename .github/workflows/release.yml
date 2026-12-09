@@ -1,0 +1,62 @@
+name: release
+
+# push to main -> ghcr.io/<owner>/jellyfin-remote-ffmpeg[-worker]:sha-<short>
+# tag vX.Y.Z   -> the same images as :X.Y.Z, plus a GitHub Release from CHANGELOG.md
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  DOCKER_BUILDKIT: "0"
+
+jobs:
+  release:
+    # Repo variable CI_RUNNER names a self-hosted runner scale set.
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Log in to ghcr.io
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build and push
+        run: |
+          set -eu
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          if [ "$GITHUB_REF_TYPE" = tag ]; then tag=${GITHUB_REF_NAME#v}; else tag=sha-$(git rev-parse --short HEAD); fi
+          docker build -t jrf-wrapper:build -f wrapper/Containerfile wrapper
+          docker build -t jrf-worker:build -f worker/Containerfile worker
+          # Records which Jellyfin images' ffmpeg builds the worker carries: <source digest>=<ffmpeg dir>;...
+          docker run --rm --entrypoint sh jrf-worker:build -c 'cat /usr/share/jellyfin-remote-ffmpeg/sources/*' > sources.txt
+          labels=$(awk '{ sub(/.*@sha256:/, "", $2); printf "%s%s=%s", (NR > 1 ? ";" : ""), $2, $1 }' sources.txt)
+          printf 'FROM jrf-worker:build\n' | docker build --label "io.github.lhns.jellyfin-remote-ffmpeg.sources=$labels" -t jrf-worker:final -
+          docker tag jrf-wrapper:build "ghcr.io/$owner/jellyfin-remote-ffmpeg:$tag"
+          docker tag jrf-worker:final "ghcr.io/$owner/jellyfin-remote-ffmpeg-worker:$tag"
+          docker push "ghcr.io/$owner/jellyfin-remote-ffmpeg:$tag"
+          docker push "ghcr.io/$owner/jellyfin-remote-ffmpeg-worker:$tag"
+
+      - name: Create GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          ver=${GITHUB_REF_NAME#v}
+          # index() rather than a regex: no bracket escaping.
+          awk -v v="$ver" '
+            index($0, "## [" v "]") == 1 { p = 1; next }
+            p && index($0, "## [") == 1 { exit }
+            p { print }
+          ' CHANGELOG.md > relnotes.md || : > relnotes.md
+          [ -s relnotes.md ] || echo "no CHANGELOG entry for $ver" >&2
+          {
+            echo
+            echo "| ffmpeg directory in the worker | Jellyfin image |"
+            echo "| --- | --- |"
+            awk '{ printf "| `/usr/lib/%s` | `%s` |\n", $1, $2 }' sources.txt
+          } >> relnotes.md
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file relnotes.md

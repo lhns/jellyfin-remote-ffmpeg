@@ -1,0 +1,34 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Jellyfin source images: the ARG lines of worker/Containerfile",
+      "managerFilePatterns": ["/^worker/Containerfile$/"],
+      "matchStrings": [
+        "# renovate: datasource=docker\\nARG [A-Z0-9_]+=(?<depName>[^:@\\s]+):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]+)"
+      ],
+      "datasourceTemplate": "docker"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchManagers": ["github-actions"],
+      "pinDigests": true
+    },
+    {
+      "description": "The dockerfile manager also sees the Jellyfin ARGs through FROM ${...}; the regex manager owns them",
+      "matchManagers": ["dockerfile"],
+      "matchFileNames": ["worker/Containerfile"],
+      "matchPackageNames": ["!debian"],
+      "enabled": false
+    },
+    {
+      "description": "Patch and digest bumps (Jellyfin sources, base images) merge after CI; major and minor Jellyfin bumps are reviewed, one PR per source",
+      "matchManagers": ["custom.regex", "dockerfile"],
+      "matchUpdateTypes": ["patch", "digest"],
+      "automerge": true
+    }
+  ]
+}

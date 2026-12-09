@@ -1,0 +1,64 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # The self-hosted runner's Docker is rootless Podman: no BuildKit.
+  DOCKER_BUILDKIT: "0"
+
+jobs:
+  sources:
+    # Repo variable CI_RUNNER names a self-hosted runner scale set; fork PRs never run on it.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
+    outputs:
+      images: ${{ steps.s.outputs.images }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: s
+        run: |
+          echo "images=$(sh tests/sources.sh | awk 'BEGIN { printf "[" } { printf "%s\"%s\"", (NR > 1 ? "," : ""), $0 } END { print "]" }')" >> "$GITHUB_OUTPUT"
+
+  unit:
+    needs: sources
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.sources.outputs.images) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sh tests/run-unit.sh "${{ matrix.image }}"
+
+  images:
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker build -t jrf-wrapper:ci -f wrapper/Containerfile wrapper
+      - run: docker build -t jrf-worker:ci -f worker/Containerfile worker
+      - run: bash tests/smoke.sh jrf-wrapper:ci jrf-worker:ci
+
+  e2e:
+    needs: [sources, images]
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.sources.outputs.images) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker build -t jrf-wrapper:ci -f wrapper/Containerfile wrapper
+      - run: docker build -t jrf-worker:ci -f worker/Containerfile worker
+      - run: OUT="$RUNNER_TEMP/e2e-out" bash tests/e2e/run.sh "${{ matrix.image }}" jrf-wrapper:ci jrf-worker:ci
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-logs-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/e2e-out
+          if-no-files-found: ignore
