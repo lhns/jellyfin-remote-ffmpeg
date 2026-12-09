@@ -1,0 +1,18 @@
+# Image volume mounted at /opt/ssh-ffmpeg in the Jellyfin pod (the wrapper's default paths).
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS build
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends openssh-client \
+ && rm -rf /var/lib/apt/lists/*
+COPY --chmod=0755 ffmpeg-wrapper /out/bin/ffmpeg
+COPY --chmod=0755 ssh-launcher /out/bin/ssh
+# The ssh closure incl. the loader; cp -L turns the symlinked sonames into regular files.
+RUN mkdir -p /out/lib /out/libexec \
+ && ln -s ffmpeg /out/bin/ffprobe \
+ && cp -L /usr/bin/ssh /out/libexec/ssh \
+ && ldd /usr/bin/ssh | grep -o '/[^ ]*' | xargs cp -L -t /out/lib \
+ && /out/bin/ssh -V
+
+FROM scratch
+LABEL org.opencontainers.image.source=https://github.com/lhns/jellyfin-remote-ffmpeg \
+      org.opencontainers.image.description="ffmpeg/ffprobe wrapper and a self-contained ssh, run Jellyfin transcodes on a remote worker"
+COPY --from=build /out/ /

@@ -1,0 +1,4 @@
+#!/bin/sh
+# The binaries' RPATH /usr/lib/jellyfin-ffmpeg/lib does not exist in this image, so
+# LD_LIBRARY_PATH selects this version's libs. Never create /usr/lib/jellyfin-ffmpeg here.
+d=${0%/*}; LD_LIBRARY_PATH=$d/dist/lib exec "$d/dist/${0##*/}" "$@"

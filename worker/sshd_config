@@ -1,0 +1,7 @@
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+HostKey /run/sshd-keys/ssh_host_ed25519_key
+# A client lost without a TCP close (node loss) otherwise keeps its transcode running.
+ClientAliveInterval 15
+ClientAliveCountMax 4
