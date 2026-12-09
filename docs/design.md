@@ -143,7 +143,8 @@ another's container works the same way.
   digest must appear in the worker's sources label, mapped to the dir in its
   `FFMPEG_SSH_REMOTE`. A deployment repo can run that as a CI step (one registry request per
   image) and as a Renovate post-upgrade task that rewrites `FFMPEG_SSH_REMOTE` from the label.
-  Without it, a mismatch shows only as silent local fallback (ADR 0006).
+  Without it, a mismatch shows only as failing hardware transcodes and silent local fallback
+  of everything else (ADR 0006).
 - **One worker for several Jellyfins** is possible with one image, but each Jellyfin passes its
   own transcode paths: two Jellyfins whose transcode dirs are different volumes at the same path
   need one worker each, or distinct transcode paths. The init cache is safe to share (ADR 0008).

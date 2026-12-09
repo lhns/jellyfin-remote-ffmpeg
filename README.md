@@ -44,6 +44,14 @@ Debian-based Jellyfin images have them; the smoke test checks every listed image
 Every ffmpeg or ffprobe call first runs `ffmpeg -version` on the worker and runs the local binary
 with the same arguments if that fails. Then:
 
+- **No hardware call falls back.** When the pre-flight fails, an ffmpeg call with a hardware option
+  (`-init_hw_device`, `-hwaccel*`, `-filter_hw_device`) or a hardware codec or filter
+  (`*_nvenc`, `*_cuvid`, `*_qsv`, `*_vaapi`, `*_cuda`, `*_opencl`, `hwupload`, `hwdownload`) in
+  any argument but the inputs and the output exits 1 at once with
+  `ffmpeg-wrapper: GPU worker unreachable; not running a hardware transcode locally`. ffprobe,
+  capability queries, subtitle and keyframe extraction and other software calls run locally.
+  An empty `FFMPEG_SSH_WORKER` still runs everything locally.
+
 - **The remote ffmpeg dies with its client.** sshd kills nothing when a session drops (no pty) and
   ffmpeg ignores stdin EOF, so ffmpeg reads stdin through a relay on the worker, and the wrapper
   holds ssh's stdin open for as long as it lives. EOF on the worker therefore means the client is
@@ -189,13 +197,12 @@ reason for the decision named.
 
 ## Limitations and open questions
 
-- **The local fallback runs Jellyfin's arguments unchanged.** With hardware encoding set in
-  Jellyfin, those reach a host without that hardware and the transcode fails; only ffprobe and
-  software transcodes fall back usefully. Open: refuse the ffmpeg fallback and keep only ffprobe
-  local, or strip hardware arguments.
-- **A missing `FFMPEG_SSH_REMOTE` dir on the worker falls back silently**, like an unreachable
-  worker. Deployments should check that the worker carries their Jellyfin's ffmpeg
-  ([docs/design.md](docs/design.md), "Consuming the images").
+- **Software calls fall back with Jellyfin's arguments unchanged**: a software transcode runs on
+  the Jellyfin host's CPU, and hardware transcodes fail instead (see "Remote ffmpeg").
+- **A missing `FFMPEG_SSH_REMOTE` dir on the worker counts as an unreachable worker**: hardware
+  transcodes fail with the message above, software calls run locally. Deployments should check
+  that the worker carries their Jellyfin's ffmpeg ([docs/design.md](docs/design.md), "Consuming
+  the images").
 - **One worker per wrapper**: no host selection or load balancing.
 - **NVENC/CUDA only on the worker**: VA-API and QSV data paths of jellyfin-ffmpeg are not where
   its binaries expect them in the worker image ([0009](docs/adr/0009-one-worker-image-with-every-jellyfin-ffmpeg.md)).

@@ -34,6 +34,7 @@ SSH_STUB = ('#!/bin/sh\ncase "$*" in *" -version") exit 0;; esac\nprintf "%s\\0"
 HLS = ["-analyzeduration", "200M", "-probesize", "1G", "-i", "file:/media/a.mkv",
        "-f", "hls", "-hls_time", "6", "/cache/transcodes/x.m3u8"]
 HLS_REWRITTEN = ["-analyzeduration", "5M", "-probesize", "50M"] + HLS[4:]
+REFUSED = b"ffmpeg-wrapper: GPU worker unreachable; not running a hardware transcode locally\n"
 SEEK = ["-ss", "30", "-i", "file:/media/a.mkv", "-map", "0:0"]
 
 # Like ssh, the pre-flight reads the caller's stdin unless given -n; the real call runs the remote
@@ -136,6 +137,57 @@ class Wrapper(unittest.TestCase):
         # The CPU fallback execs the local ffmpeg, once.
         self.stub(os.path.join("local", "ffmpeg"), '#!/bin/sh\nprintf "%s\\0" "$@" >> "$OUT"\n')
         self.assertEqual(self.run_wrapper("ffmpeg", SEEK + HLS[6:], remote=False), SEEK + HLS[6:])
+
+    def fallback(self, name, args, worker=True):
+        """Runs with the worker down (or unset); returns (exit code, stderr, local argv or None)."""
+        self.ssh = self.stub("ssh_down", "#!/bin/sh\nexit 1\n")
+        if os.path.exists(self.out):
+            os.remove(self.out)
+        t = time.time()
+        p = subprocess.run([BASH, os.path.join(self.d, name), *args], env=self.env(worker, OUT=self.out),
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30)
+        self.assertLess(time.time() - t, 3)
+        if not os.path.exists(self.out):
+            return p.returncode, p.stderr, None
+        with open(self.out, "rb") as f:
+            return p.returncode, p.stderr, f.read().decode().split("\0")[:-1]
+
+    def test_hardware_call_refused_without_worker(self):
+        # Each marker alone must refuse: removing one from the wrapper's list fails its subtest.
+        nvenc = ["-init_hw_device", "cuda=cu:0", "-filter_hw_device", "cu", "-hwaccel", "cuda",
+                 "-hwaccel_output_format", "cuda", "-i", "file:/media/a.mkv", "-c:v", "h264_nvenc"] + HLS[6:]
+        markers = [["-init_hw_device", "cuda=cu:0"], ["-hwaccel", "cuda"], ["-hwaccel_output_format", "cuda"],
+                   ["-filter_hw_device", "cu"], ["-c:v", "h264_nvenc"], ["-c:v", "h264_cuvid"],
+                   ["-c:v", "hevc_qsv"], ["-c:v", "h264_vaapi"], ["-vf", "scale_cuda=1280:720"],
+                   ["-vf", "tonemap_opencl=format=nv12"], ["-vf", "format=nv12,hwupload"],
+                   ["-vf", "hwdownload,format=nv12"]]
+        for args in [nvenc] + [m + ["-i", "file:/media/a.mkv"] + HLS[6:] for m in markers]:
+            with self.subTest(args=args[:2]):
+                rc, err, ran = self.fallback("ffmpeg", args)
+                self.assertNotEqual(rc, 0)
+                self.assertEqual(err, REFUSED)
+                self.assertIsNone(ran)
+
+    def test_software_calls_fall_back_without_worker(self):
+        cases = [
+            ("ffprobe", ["-analyzeduration", "200M", "-print_format", "json", "-show_streams", "/media/a.mkv"]),
+            ("ffmpeg", ["-i", "file:/media/a.mkv", "-map", "0:s:0", "-f", "ass", "/cache/s.ass"]),
+            ("ffmpeg", ["-version"]),
+            ("ffmpeg", ["-hide_banner", "-h", "filter=scale_cuda"]),
+            ("ffmpeg", ["-h", "encoder=h264_nvenc", "-hide_banner"]),
+            ("ffmpeg", ["-hide_banner", "-hwaccels"]),
+            ("ffmpeg", ["-skip_frame", "nokey", "-i", "file:/media/a.mkv", "-f", "null", "-"]),
+            ("ffmpeg", ["-i", "file:/media/a.mkv", "-t", "600", "-ac", "1", "-f", "chromaprint", "-"]),
+            ("ffmpeg", ["-i", "file:/media/x_nvenc_cuda.mkv", "-f", "mp4", "/cache/hwupload_qsv.mp4"]),
+        ]
+        for name, args in cases:
+            with self.subTest(args=args):
+                self.assertEqual(self.fallback(name, args), (0, b"", args))
+
+    def test_unset_worker_runs_hardware_call_locally(self):
+        # The disable switch is deliberate: Jellyfin's host has the hardware then.
+        args = ["-hwaccel", "cuda", "-i", "file:/media/a.mkv", "-c:v", "h264_nvenc", "/cache/o.mp4"]
+        self.assertEqual(self.fallback("ffmpeg", args, worker=False), (0, b"", args))
 
     def test_local_fallback_leaves_others(self):
         args = ["-analyzeduration", "200M", "-probesize", "1G", "/media/a.mkv"]
@@ -639,7 +691,7 @@ class Shipping(unittest.TestCase):
         self.assertTrue(self.replayed())
 
     def test_stop_with_cut_segment_1_stores_nothing(self):
-        self.stop_after_segment(0, ("-g", "72"), env={"FAKE_TRUNC": "1"})
+        self.stop_after_segment(0, ("-g", "72"), delay=0.6, env={"FAKE_TRUNC": "1"})
         self.assertEqual(self.entries(), [])
 
     def test_stop_without_forced_keyframes_stores_nothing(self):

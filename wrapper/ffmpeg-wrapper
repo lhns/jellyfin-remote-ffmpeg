@@ -58,12 +58,37 @@ sshopts=(-q
 [ "$port" != "$worker" ] && sshopts+=(-p "$port")
 target="$user@$host"
 
-# Pre-flight on every call, no stored host state: any failure runs the local binary. Also warms
-# the ControlMaster the real call reuses.
+# A hardware ffmpeg call: a hardware option, or a hardware codec or filter in any value but the
+# inputs and the last argument (file names are free text). Capability queries (-h filter=…) are not.
+hwcall() {
+  local a prev='' n=0
+  [ "$self" = ffmpeg ] || return 1
+  for a; do
+    n=$((n + 1))
+    case $a in
+      -version|-encoders|-decoders|-hwaccels|-filters|-h|-muxers|-fp_format) return 1;;
+    esac
+    if [ "$prev" != -i ] && [ $n != $# ]; then
+      case $a in
+        -init_hw_device|-hwaccel|-hwaccel_*|-filter_hw_device) return 0;;
+        *_nvenc*|*_cuvid*|*_qsv*|*_vaapi*|*_cuda*|*_opencl*|*hwupload*|*hwdownload*) return 0;;
+      esac
+    fi
+    prev=$a
+  done
+  return 1
+}
+
+# Pre-flight on every call, no stored host state: any failure runs the local binary, except for a
+# hardware call, which fails at once (ADR 0006). Also warms the ControlMaster the real call reuses.
 # -n: without it this ssh eats stdin meant for the real call, e.g. the "?q" of Jellyfin's
 # pause-key check, which then finds no "p" key and never throttles.
 # timeout: through a ControlMaster whose worker stopped answering, ConnectTimeout never applies.
 if ! timeout 3 "$ssh" -n "${sshopts[@]}" "$target" "$remote/ffmpeg" -version >/dev/null 2>&1; then
+  if hwcall "$@"; then
+    echo "ffmpeg-wrapper: GPU worker unreachable; not running a hardware transcode locally" >&2
+    exit 1
+  fi
   run_local "$@"
 fi
 
