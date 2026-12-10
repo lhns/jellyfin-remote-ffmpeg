@@ -5,6 +5,8 @@ when tagging.
 
 ## [Unreleased]
 
+## [0.1.2]
+
 - Attachment extraction (`-dump_attachment`) runs on the local ffmpeg: on the worker the fonts
   were written to the ssh user's home and Jellyfin never got them, and 12.4's per-attachment
   extraction failed. Jellyfin's extraction before every burn-in start and seek is answered in
