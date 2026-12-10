@@ -35,9 +35,82 @@ class InitCache(ShippingCase):
         self.assertTrue(self.replayed())
         self.assertEqual(self.entries(), [])
 
-    def test_no_entry_for_cut_segment_1(self):
-        # q while segment 1 is written: ffmpeg renames the cut segment into place; no entry.
+    def test_cut_segment_1_is_not_stored(self):
+        # q while segment 1 is written: ffmpeg renames the cut segment into place. Segment 0 is
+        # whole only if the cut 1 got shipped before the stop: depth 1 or nothing, never 2.
         self.stop_after_segment(0, delay=0.6, env={"FAKE_TRUNC": "1"})
+        if self.entries():
+            self.assert_entry(X, 1)
+
+    def test_stop_after_segment_0_stores_depth_1(self):
+        # A resume: Jellyfin stops its position-0 job once segment 0 is in place (N+1 links).
+        probed = os.path.join(self.d, "probed")
+        self.stop_after_segment(0, ("-g", "72"), delay=2, env={"FAKE_PROBED": probed})
+        self.assertTrue(os.path.exists(probed))  # stored by the length check, not segment 1
+        self.assert_entry(X, 1)
+        # The next start replays init and segment 0 before ffmpeg writes any segment (paused),
+        # then ffmpeg's own segment 1 follows and the job deepens the entry.
+        p = self.start(segments=4, delay=0.5, name=Y, seed="a", inp=self.media(), extra=("-g", "72"))
+        self.key(p, b"p")
+        self.wait_for(lambda: Y + "0.mp4" in self.files())
+        time.sleep(1)
+        self.assertNotIn(Y + "1.mp4", self.files())
+        self.assertEqual(self.triple(Y, depth=1), self.triple(X, self.copy, 1))
+        self.key(p, b"u")
+        self.assertEqual(p.wait(timeout=60), 0)
+        self.assertEqual(self.content(self.t, Y + "1.mp4"), self.content(self.copy, Y + "1.mp4"))
+        self.assert_worker_clean()
+        self.assert_entry(Y, 3)  # X's init and 0, equal to Y's own, and Y's 1 and 2
+
+    def test_depth_1_hit_upgrades_to_depth_2(self):
+        self.job(X, "a", segments=2)  # segment 1 is the last: not known whole
+        self.assert_entry(X, 1)
+        self.job(Y, "a", segments=3)  # its own 1 is whole once 2 exists; its 2 is the last
+        self.assertTrue(self.replayed())
+        self.assert_entry(X, 2)
+
+    def test_depth_1_hit_stopped_early_keeps_entry(self):
+        self.job(X, "a", segments=1, extra=("-g", "72"))
+        self.assert_entry(X, 1)
+        self.stop_after_segment(0, ("-g", "72"), delay=2, name=Y)  # the replayed 0; nothing of its own
+        self.assert_entry(X, 1)
+
+    def test_no_downgrade_by_overtaken_miss(self):
+        # A slow miss reaches segment 1 (depth 1 known) after a concurrent job of the same key
+        # stored depth 3, then stops.
+        slow = self.start(segments=-1, delay=3, name=Y, inp=self.media(), extra=("-g", "72"))
+        self.wait_for(lambda: Y + "0.mp4" in self.files())
+        fast = self.start(segments=4, delay=0.05, name=X, inp=self.media(), extra=("-g", "72"))
+        self.assertEqual(fast.wait(timeout=60), 0)
+        self.wait_for(lambda: [e[-2:] for e in self.entries()] == [".3"])
+        self.assertNotIn(Y + "1.mp4", self.files())
+        self.wait_for(lambda: Y + "1.mp4" in self.files())
+        self.key(slow, b"q\n")
+        self.assertEqual(slow.wait(timeout=30), 0)
+        self.assert_worker_clean()
+        self.assert_entry(X, 3)
+
+    def test_mismatch_on_depth_1_hit_evicts(self):
+        # Same init, other segments: only segment 0's compare can catch it.
+        self.job(X, "a", segments=2)
+        self.assert_entry(X, 1)
+        # Segments slower than the sweep: segment 0 is taken long before its successor exists.
+        p = self.start(segments=4, delay=0.4, name=Y, inp=self.media(), env={"FAKE_SEG_SEED": "z"})
+        self.assertEqual(p.wait(timeout=60), 0)
+        self.assert_worker_clean()
+        self.assertEqual(self.content(self.t, Y + "-1.mp4"), self.content(self.t, X + "-1.mp4"))
+        self.assertEqual(self.entries(), [])  # and not rebuilt from the job's own segments
+
+    def test_stop_during_cut_segment_0_stores_nothing(self):
+        self.stop_after_segment(-1, ("-g", "72"), delay=2, env={"FAKE_TRUNC": "1"})
+        self.assertEqual(self.entries(), [])
+
+    def test_one_whole_segment_stores_depth_1_with_keyframes(self):
+        self.job(X, "a", segments=1, extra=("-g", "72"))
+        self.assert_entry(X, 1)
+
+    def test_short_segment_0_stores_nothing(self):
+        self.job(X, "a", segments=1, extra=("-g", "72"), env={"FAKE_SHORT_LAST": "1"})
         self.assertEqual(self.entries(), [])
 
     def test_stop_after_segment_1_stores_verified(self):
@@ -50,35 +123,37 @@ class InitCache(ShippingCase):
         self.job(Y, "a")
         self.assertTrue(self.replayed())
 
-    def test_stop_with_cut_segment_1_stores_nothing(self):
+    # Stopped after segment 1: segment 0 is whole (its successor exists), segment 1 only by the
+    # length check. Where that check does not apply or fails, the entry stays at depth 1.
+    def test_stop_with_cut_segment_1_stores_depth_1(self):
         self.stop_after_segment(0, ("-g", "72"), delay=0.6, env={"FAKE_TRUNC": "1"})
-        self.assertEqual(self.entries(), [])
+        self.assert_entry(X, 1)
 
-    def test_stop_without_forced_keyframes_stores_nothing(self):
+    def test_stop_without_forced_keyframes_stores_depth_1(self):
         self.stop_after_segment(1, (), delay=2)
-        self.assertEqual(self.entries(), [])
+        self.assert_entry(X, 1)
 
-    def test_stop_with_long_gop_stores_nothing(self):
+    def test_stop_with_long_gop_stores_depth_1(self):
         # -g 250 at -hls_time 3: a segment 3 s long need not end at a forced keyframe.
         self.stop_after_segment(1, ("-g", "250"), delay=2)
-        self.assertEqual(self.entries(), [])
+        self.assert_entry(X, 1)
 
     def test_stop_with_jellyfin_keyframe_expression_stores(self):
         self.stop_after_segment(1, ("-force_key_frames:0", "expr:gte(t,n_forced*3)"), delay=2)
-        self.assertEqual(len(self.entries()), 1)
+        self.assert_entry(X, 2)
 
-    def test_stop_with_other_keyframe_expression_stores_nothing(self):
+    def test_stop_with_other_keyframe_expression_stores_depth_1(self):
         self.stop_after_segment(1, ("-force_key_frames:0", "expr:gte(t,n_forced*10)"), delay=2)
-        self.assertEqual(self.entries(), [])
+        self.assert_entry(X, 1)
 
     def test_stop_with_slow_ffprobe_stays_bounded(self):
         # The relay KILLs 5 s after its TERM; settle must not run into that.
         self.assertLess(self.stop_after_segment(1, ("-g", "72"), 2, {"FAKE_PROBE_SLEEP": "10"}), 5)
-        self.assertEqual(self.entries(), [])
+        self.assert_entry(X, 1)
 
-    def test_stop_of_video_copy_stores_nothing(self):
+    def test_stop_of_video_copy_stores_depth_1(self):
         self.stop_after_segment(1, ("-g", "72", "-c:v", "copy"), delay=2)
-        self.assertEqual(self.entries(), [])
+        self.assert_entry(X, 1)
 
     def test_replay_matching_ffmpeg_keeps_entry(self):
         self.job(X, "a")
@@ -97,17 +172,21 @@ class InitCache(ShippingCase):
         self.assertTrue(self.replayed())
         self.assertEqual(self.entries(), [])
 
-    def test_no_entry_for_short_media(self):
-        self.job(X, "a", segments=2)
+    def test_no_entry_for_one_segment(self):
+        self.job(X, "a", segments=1)
         self.assertEqual(self.entries(), [])
+
+    def test_two_segments_store_depth_1(self):
+        self.job(X, "a", segments=2)
+        self.assert_entry(X, 1)
 
     def test_two_whole_segments_store_with_keyframes(self):
         self.job(X, "a", segments=2, extra=("-g", "72"))
         self.assert_entry(X, 2)
 
-    def test_short_segment_1_stores_nothing(self):
+    def test_short_segment_1_stores_depth_1(self):
         self.job(X, "a", segments=2, extra=("-g", "72"), env={"FAKE_SHORT_LAST": "1"})
-        self.assertEqual(self.entries(), [])
+        self.assert_entry(X, 1)
 
     def test_stale_staging_dir_not_reused(self):
         # Junk staging dirs for the PIDs a shipper may get next: none may leak into the entry.
