@@ -357,16 +357,7 @@ exec 5<&-
   set -f
   IFS='
 '
-  rc=0 px=
-  # ffmpeg's own copy ($d/o) of replayed file $pn, now known whole, must equal the entry's, or the
-  # entry goes for good. Not after ffmpeg failed.
-  check() {
-    if [ "$rc" = 0 ] && [ -e "$ic/$hk/$pn" ] && ! cmp -s "$d/o" "$ic/$hk/$pn"; then
-      rm -rf "$ic/${hk:?}"
-      [ -z "$key" ] || : >"$ic/.$$/bad"
-    fi
-    rm -f "$d/o"; px=
-  }
+  rc=0
   stage() {
     case $1 in
       "$init") n=i;; "$s0") n=0;;
@@ -390,20 +381,20 @@ exec 5<&-
         "$init") [ "$1" = 1 ] || [ "$name" != "$list" ] || continue;;
       esac
       mv "$d/out/$name" "$d/f" || return
-      # A replayed name is not shipped; ffmpeg's copy is held until known whole (the init at
-      # once, a segment once its successor arrives, before that successor can deepen the entry)
-      # and checked.
+      # A replayed name: ffmpeg's own copy, once known whole (the init; a segment whose successor
+      # exists, unless ffmpeg failed), must equal the entry's, or the entry goes.
       if [ -n "$hit" ]; then
-        [ "$name" != "$px" ] || check
         case $name in
           "$init") n=i x=;; "$s0") n=0 x=$s1;; "$s1") n=1 x=$s2;; "$s2") n=2 x=$s3;; *) n=;;
         esac
         case $n in [0-9]) [ "$n" -lt "$hit" ] || n=;; esac
         if [ -n "$n" ]; then
-          mv "$d/f" "$d/o" || return
-          pn=$n px=$x
-          [ -n "$x" ] || check
-          continue
+          if [ "$rc" = 0 ] && { [ -z "$x" ] || [ -e "$d/out/$x" ]; } && [ -e "$ic/$hk/$n" ] &&
+            ! cmp -s "$d/f" "$ic/$hk/$n"; then
+            rm -rf "$ic/${hk:?}"
+            [ -z "$key" ] || : >"$ic/.$$/bad"
+          fi
+          rm "$d/f"; continue
         fi
       fi
       [ -z "$key" ] || stage "$name"

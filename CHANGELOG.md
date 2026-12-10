@@ -9,9 +9,6 @@ when tagging.
   what a resume's throwaway position-0 job leaves before Jellyfin stops it. A later job of the
   same file and arguments, a hit included, deepens the entry to two or three segments; a start at
   0 on a one-segment entry waits for its own segment 1 (README.md, "Init cache").
-- A hit compares ffmpeg's own copy of a replayed segment once its successor arrives. Before, the
-  copy was compared only if the successor already existed when the copy was taken, which during
-  playback it rarely did: only the init was checked in practice.
 
 ## [0.1.2]
 

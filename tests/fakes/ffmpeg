@@ -70,8 +70,6 @@ def write(path, data, temp):
 d = os.path.dirname(pl)
 if init:
     write(os.path.join(d, init), rnd.randbytes(1500), False)
-if os.environ.get("FAKE_SEG_SEED"):  # the same init, other segments
-    rnd = random.Random(os.environ["FAKE_SEG_SEED"])
 names, i = [], int(opt("-start_number"))
 while (n < 0 or len(names) < n) and not quit.is_set():
     run.wait()

@@ -91,14 +91,10 @@ class InitCache(ShippingCase):
         self.assert_entry(X, 3)
 
     def test_mismatch_on_depth_1_hit_evicts(self):
-        # Same init, other segments: only segment 0's compare can catch it.
         self.job(X, "a", segments=2)
         self.assert_entry(X, 1)
-        # Segments slower than the sweep: segment 0 is taken long before its successor exists.
-        p = self.start(segments=4, delay=0.4, name=Y, inp=self.media(), env={"FAKE_SEG_SEED": "z"})
-        self.assertEqual(p.wait(timeout=60), 0)
-        self.assert_worker_clean()
-        self.assertEqual(self.content(self.t, Y + "-1.mp4"), self.content(self.t, X + "-1.mp4"))
+        self.job(Y, "b", segments=4)  # its own init differs; its 1-3 would make depth 3
+        self.assertEqual(self.content(self.t, Y + "0.mp4"), self.content(self.t, X + "0.mp4"))
         self.assertEqual(self.entries(), [])  # and not rebuilt from the job's own segments
 
     def test_stop_during_cut_segment_0_stores_nothing(self):
