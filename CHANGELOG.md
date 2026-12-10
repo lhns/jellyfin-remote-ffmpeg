@@ -5,6 +5,14 @@ when tagging.
 
 ## [Unreleased]
 
+## [0.1.4]
+
+- On an init cache hit ffmpeg starts first and the entry's files ship meanwhile, so ffmpeg's
+  start no longer waits for the replay (about 12 MB for 4K).
+- A hit compares every replayed segment with ffmpeg's own copy, once its successor exists; before,
+  only the init was checked in practice. A mismatch evicts the entry. An encoder that is not
+  deterministic would evict on every hit: the cache is off, not wrong (README.md, "Init cache").
+
 ## [0.1.3]
 
 - Resumes fill the init cache: an entry may hold the init and segment 0 alone, what a resume's

@@ -91,11 +91,47 @@ class InitCache(ShippingCase):
         self.assert_entry(X, 3)
 
     def test_mismatch_on_depth_1_hit_evicts(self):
+        # Same init, other segments: only segment 0's compare can catch it.
         self.job(X, "a", segments=2)
         self.assert_entry(X, 1)
-        self.job(Y, "b", segments=4)  # its own init differs; its 1-3 would make depth 3
-        self.assertEqual(self.content(self.t, Y + "0.mp4"), self.content(self.t, X + "0.mp4"))
+        # Segments slower than the sweep: segment 0 is taken long before its successor exists.
+        p = self.start(segments=4, delay=0.4, name=Y, inp=self.media(), env={"FAKE_SEG_SEED": "z"})
+        self.assertEqual(p.wait(timeout=60), 0)
+        self.assert_worker_clean()
+        self.assertEqual(self.content(self.t, Y + "-1.mp4"), self.content(self.t, X + "-1.mp4"))
         self.assertEqual(self.entries(), [])  # and not rebuilt from the job's own segments
+
+    def test_mismatch_on_depth_3_hit_evicts(self):
+        self.job(X, "a")
+        self.assert_entry(X, 3)
+        p = self.start(segments=5, delay=0.4, name=Y, inp=self.media(), env={"FAKE_SEG_SEED": "z"})
+        self.assertEqual(p.wait(timeout=60), 0)
+        self.assertEqual(self.entries(), [])
+
+    def test_last_replayed_segment_without_successor_is_not_compared(self):
+        # Its own copy may be cut: only a successor shows it whole.
+        self.job(X, "a", segments=2)
+        self.assert_entry(X, 1)
+        self.job(Y, "a", segments=1, env={"FAKE_SEG_SEED": "z"})
+        self.assertEqual(self.triple(Y, depth=1), self.triple(X, self.copy, 1))
+        self.assert_entry(X, 1)
+
+    def test_ffmpeg_starts_while_the_entry_ships(self):
+        # Over a slow link the depth-3 replay takes seconds; ffmpeg must not wait for it, and its
+        # own output must not overtake it.
+        self.job(X, "a")
+        entry = self.entry()
+        self.ssh = self.exe("ssh_slow", SSH_SLOW)
+        os.remove(os.path.join(self.d, "fake.pid"))  # the first job's
+        p = self.start(segments=-1, delay=0.05, name=Y, seed="b", inp=self.media())
+        self.wait_for(lambda: os.path.exists(os.path.join(self.d, "fake.pid")), 5)
+        self.assertNotIn(Y + "2.mp4", self.files())  # the replay's last file is still on its way
+        self.wait_for(lambda: Y + "2.mp4" in self.files(), 90)
+        self.assertEqual(self.content(self.t, Y + "-1.mp4"), entry["i"])
+        self.assertEqual(self.content(self.t, Y + "2.mp4"), entry["2"])
+        self.key(p, b"q\n")
+        self.assertEqual(p.wait(timeout=30), 0)
+        self.assert_worker_clean()
 
     def test_stop_during_cut_segment_0_stores_nothing(self):
         self.stop_after_segment(-1, ("-g", "72"), delay=2, env={"FAKE_TRUNC": "1"})
@@ -110,8 +146,8 @@ class InitCache(ShippingCase):
         self.assertEqual(self.entries(), [])
 
     def test_stop_after_segment_1_stores_verified(self):
-        # Stopped right after segment 1, before segment 2 (slow segments: 2 is not done when the
-        # stop reaches the worker).
+        # A resume: Jellyfin stops the position-0 job right after segment 1, before segment 2
+        # (slow segments: 2 is not done when the stop reaches the worker).
         probed = os.path.join(self.d, "probed")
         self.stop_after_segment(1, ("-g", "72"), delay=2, env={"FAKE_PROBED": probed})
         self.assertTrue(os.path.exists(probed))  # stored by the length check, not segment 2
