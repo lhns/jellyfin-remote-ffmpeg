@@ -13,10 +13,10 @@
     },
     {
       "customType": "regex",
-      "description": "The actionlint image the CI lint job runs",
-      "managerFilePatterns": ["/^\\.github/workflows/ci\\.yml$/"],
+      "description": "Images pinned by tag and digest in scripts: actionlint in CI, postgres and python in the e2e test",
+      "managerFilePatterns": ["/^\\.github/workflows/ci\\.yml$/", "/^tests/e2e/run\\.sh$/"],
       "matchStrings": [
-        "(?<depName>rhysd/actionlint):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]+)"
+        "(?<depName>[a-z0-9][a-z0-9._/-]*):(?<currentValue>[A-Za-z0-9][A-Za-z0-9._-]*)@(?<currentDigest>sha256:[a-f0-9]{64})"
       ],
       "datasourceTemplate": "docker"
     }
