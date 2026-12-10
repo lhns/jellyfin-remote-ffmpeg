@@ -19,12 +19,12 @@ mkdir -p "$tmpdir" 2>/dev/null || true
 # Playback transcodes only (ffmpeg writing HLS): Jellyfin's analyzeduration/probesize make ffmpeg
 # read until every PGS track has a packet, which delays the first segment. Library probing
 # (ffprobe) and every other call keep the defaults: subtitle canvas sizes come from them.
-hls=0 pl=
+hls=0 dump=0 pl=
 if [ "$self" = ffmpeg ]; then
   prev=
   for a in "$@"; do
     { [ "$prev" = -f ] && [ "$a" = hls ]; } && hls=1
-    [ "$prev" = -i ] || case "$a" in *.m3u8) hls=1 pl=$a;; esac
+    [ "$prev" = -i ] || case "$a" in *.m3u8) hls=1 pl=$a;; -dump_attachment*) dump=1;; esac
     prev=$a
   done
 fi
@@ -42,18 +42,22 @@ fi
 
 run_local() { exec "$localdir/$self" "$@"; }           # CPU fallback
 
-# Jellyfin's font extraction before a burn-in, exact shape only (README.md, "Font extraction").
-# It dumps into Jellyfin's working directory, which the worker lacks, so it runs locally. With no
-# attachment stream it would write nothing and exit 0. A failed or unsure probe: as any other call.
-if [ "$self" = ffmpeg ] && [ $# = 10 ] && [ "$1" = -dump_attachment:t ] && [ -z "$2" ] && [ "$3" = -y ] &&
-  [ "$4" = -i ] && [ "$6" = -t ] && [ "$7" = 0 ] && [ "$8" = -f ] && [ "$9" = null ] && [ "${10}" = null ] &&
-  case $5 in file:/*) [ -f "${5#file:}" ];; *) false;; esac &&
-  s=$(timeout 5 "$localdir/ffprobe" -v error -show_entries stream=codec_type -of csv=p=0 "$5" </dev/null 2>/dev/null)
-then
-  case $s in
-    *attachment*) run_local "$@";;
-    *audio*|*video*) exit 0;;                           # without either, ffmpeg would exit 1
-  esac
+# Attachment extraction (README.md, "Font extraction") runs locally: it writes into Jellyfin's
+# attachment folder, which the worker lacks. Jellyfin's bulk form, exact shape, writes nothing and
+# exits 0 for a file without attachment streams, so then it is answered. Files already in the
+# folder (its working directory) mean attachments: no probe.
+if [ "$dump" = 1 ]; then
+  if [ $# = 10 ] && [ "$1" = -dump_attachment:t ] && [ -z "$2" ] && [ "$3" = -y ] && [ "$4" = -i ] &&
+    [ "$6" = -t ] && [ "$7" = 0 ] && [ "$8" = -f ] && [ "$9" = null ] && [ "${10}" = null ] &&
+    case $5 in file:/*) [ -f "${5#file:}" ];; *) false;; esac && [ -z "$(ls -A)" ] &&
+    s=$(timeout 2 "$localdir/ffprobe" -v error -show_entries stream=codec_type -of csv=p=0 "$5" </dev/null 2>/dev/null)
+  then
+    case $s in
+      *attachment*) ;;
+      *audio*|*video*) exit 0;;                         # without either, ffmpeg fails
+    esac
+  fi
+  run_local "$@"
 fi
 
 # No worker configured -> straight to local (safe default / disable switch).

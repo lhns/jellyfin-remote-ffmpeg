@@ -21,9 +21,10 @@ a failed playback, and its library scans run ffprobe constantly.
 - **Amended 2026-12-09: a hardware call never falls back.** After a failed pre-flight, an ffmpeg
   call with a hardware option, codec or filter exits 1 with one stderr line; only software calls
   run locally. The detection is a denylist (README.md, "Remote ffmpeg").
-- **Amended 2026-12-10: Jellyfin's font extraction runs locally, without a pre-flight**, matched
-  by its exact argv: it writes into Jellyfin's working directory. A local ffprobe that finds no
-  attachment stream answers it with exit 0 instead (README.md, "Font extraction").
+- **Amended 2026-12-10: an attachment extraction (`-dump_attachment`) runs locally, without a
+  pre-flight**: it writes into Jellyfin's attachment folder. Jellyfin's bulk form, by its exact
+  argv, is answered with exit 0 when a local ffprobe finds no attachment stream (README.md, "Font
+  extraction").
 
 ## Consequences
 
