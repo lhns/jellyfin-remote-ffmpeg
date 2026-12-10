@@ -5,6 +5,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 from helpers import BASH, WRAPPER, write_exe
@@ -76,6 +77,18 @@ class Fonts(unittest.TestCase):
         self.assertEqual(len(self.calls("probe")), 1)
         self.assertEqual((self.remote_argv(), self.calls("local"), os.listdir(self.cwd)), (None, [], []))
 
+    def test_audio_only_answers_at_once(self):
+        self.tools('echo audio\n')
+        self.assertEqual(self.run_wrapper(dump(self.media)), 0)
+        self.assertEqual((self.remote_argv(), self.calls("local")), (None, []))
+
+    def test_hung_probe_runs_the_call_as_before(self):
+        self.tools('exec sleep 20\n')
+        t = time.time()
+        self.assertEqual(self.run_wrapper(dump(self.media)), 0)
+        self.assertLess(time.time() - t, 10)
+        self.assertEqual(self.remote_argv(), dump(self.media))
+
     def test_attachment_runs_locally_unchanged(self):
         self.tools('echo video; echo audio; echo attachment\n')
         self.assertEqual(self.run_wrapper(dump(self.media)), 1)     # the local stub's status
@@ -113,6 +126,9 @@ class Fonts(unittest.TestCase):
             dump(m + ".missing"),
             dump(m) + ["-y"],
         ]
+        for i in range(10):                                  # each position on its own
+            if i != 4:
+                cases.append(dump(m)[:i] + ["x"] + dump(m)[i + 1:])
         for args in cases:
             with self.subTest(args=args):
                 shutil.rmtree(self.rec)

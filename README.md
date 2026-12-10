@@ -96,13 +96,14 @@ to extract the fonts an MKV carries for ASS rendering. It does so whenever the f
 attachment not yet in that folder, and it also lists image attachments (cover art), which this
 call never writes, so for such a file it repeats on every start.
 
-That exact argv runs locally, never on the worker: `-dump_attachment:t ""` writes into the
-working directory, and Jellyfin's is not on the worker (there the fonts landed in the ssh user's
-home and Jellyfin got none). First the local ffprobe lists the file's stream types (`timeout 5`):
+That exact argv is decided locally: `-dump_attachment:t ""` writes into the working directory,
+and Jellyfin's is not on the worker (there the fonts landed in the ssh user's home and Jellyfin
+got none). First the local ffprobe lists the file's stream types (`timeout 5`):
 
 - **No `attachment` stream, at least one audio or video stream**: the wrapper exits 0 without
-  running anything. ffmpeg would write nothing and exit 0 too; Jellyfin reads only the exit code
-  and that its folder still exists. ffprobe opens the file with the same library and defaults,
+  running anything. ffmpeg would write nothing too, and exit 0 unless it fails on the file
+  itself (an undecodable stream, say), which then fails the transcode instead of this call;
+  Jellyfin reads only the exit code and that its folder still exists. ffprobe opens the file with the same library and defaults,
   so it sees the streams the dump would; a font after the clusters is found through the SeekHead
   without reading there.
 - **An `attachment` stream**: the call runs unchanged on the local ffmpeg, and the fonts land
