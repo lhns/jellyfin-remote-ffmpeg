@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 # Fake ffmpeg: hlsenc's file handling with temp_file. The init file in place and before the first
 # segment, segments and the playlist via .tmp + rename, the vod playlist at the end. q finishes the
-# current segment, p/u pause before the next one. Writes a copy of every file to $FAKE_COPY. With
-# FAKE_TRUNC a q cuts the segment being written and renames it into place, as ffmpeg's trailer
-# does. A whole segment ends in #WHOLE#, which the fake ffprobe reads as 3.003 s of video.
+# current segment, p/u pause before the next one, leaving fake.paused next to $FAKE_PID while
+# paused. Writes a copy of every file to $FAKE_COPY. With FAKE_TRUNC a q cuts the segment being
+# written and renames it into place, as ffmpeg's trailer does. With FAKE_GATE, segment N is
+# finished only once $FAKE_GATE/N exists (a q does not open it). A whole segment ends in #WHOLE#,
+# which the fake ffprobe reads as 3.003 s of video.
 import os, random, sys, threading, time
 WHOLE = b"#WHOLE#"
 a = sys.argv[1:]
+def put(path, text):  # whole or not at all: the tests read these while a new job rewrites them
+    t = "%s.%d" % (path, os.getpid())  # concurrent jobs write the same names
+    with open(t, "w") as f:
+        f.write(text)
+    os.rename(t, path)
 if a[-1] == "-":  # the prefetch twin: records itself next to $FAKE_PID, then sleeps $FAKE_TWIN_SLEEP
     import signal
     t = os.path.join(os.path.dirname(os.environ["FAKE_PID"]), "twin.")
@@ -18,20 +25,15 @@ if a[-1] == "-":  # the prefetch twin: records itself next to $FAKE_PID, then sl
         except OSError:
             return False
     fds = " ".join("%d=%s" % (x, os.readlink("/proc/self/fd/%d" % x)) for x in range(10) if isopen(x))
-    with open(t + "fds", "w") as f:
-        f.write(fds)
-    with open(t + "argv", "w") as f:
-        f.write("\0".join(a))
-    with open(t + "pid", "w") as f:
-        f.write(str(os.getpid()))
+    put(t + "fds", fds)
+    put(t + "argv", "\0".join(a))
+    put(t + "pid", str(os.getpid()))
     if os.environ.get("FAKE_TWIN_NOISE"):
         os.write(1, b"twin stdout\n"); os.write(2, b"twin stderr\n")
     time.sleep(float(os.environ.get("FAKE_TWIN_SLEEP", "0")))
     sys.exit(int(os.environ.get("FAKE_TWIN_RC", "0")))
-with open(os.environ["FAKE_PID"], "w") as f:
-    f.write(str(os.getpid()))
-with open(os.environ["FAKE_ARGV"], "w") as f:
-    f.write("\0".join(a))
+put(os.environ["FAKE_PID"], str(os.getpid()))
+put(os.environ["FAKE_ARGV"], "\0".join(a))
 opt = lambda k: a[a.index(k) + 1] if k in a else None
 pl, pat, init = a[-1], opt("-hls_segment_filename"), opt("-hls_fmp4_init_filename")
 tf = "temp_file" in (opt("-hls_flags") or "")
@@ -51,13 +53,13 @@ def keys():
             run.set()
 threading.Thread(target=keys, daemon=True).start()
 rnd = random.Random(os.environ["FAKE_SEED"])
-def write(path, data, temp):
+def write(path, data, temp, gate=None):
     t = path + ".tmp" if temp else path
     with open(t, "wb") as f:
         f.write(data[:len(data) // 2]); f.flush()
         cut = lambda: temp and quit.is_set() and os.environ.get("FAKE_TRUNC")
         end = time.time() + delay
-        while time.time() < end and not cut():
+        while (time.time() < end or gate and not os.path.exists(gate)) and not cut():
             time.sleep(0.01)
         if cut():
             data = data[:len(data) // 2]
@@ -74,12 +76,16 @@ if os.environ.get("FAKE_SEG_SEED"):  # the same init, other segments
     rnd = random.Random(os.environ["FAKE_SEG_SEED"])
 names, i = [], int(opt("-start_number"))
 while (n < 0 or len(names) < n) and not quit.is_set():
-    run.wait()
+    if not run.wait(0.01):
+        paused = os.path.join(os.path.dirname(os.environ["FAKE_PID"]), "fake.paused")
+        open(paused, "w").close()
+        run.wait()
+        os.remove(paused)
     name = pat.replace("%d", str(i))
     data = rnd.randbytes(rnd.randrange(100000, 1500000)) + WHOLE
     if os.environ.get("FAKE_SHORT_LAST") and len(names) == n - 1:
         data = data[:len(data) // 2]  # media ends mid-segment
-    write(name, data, tf)
+    write(name, data, tf, os.environ.get("FAKE_GATE") and os.path.join(os.environ["FAKE_GATE"], str(i)))
     names.append(os.path.basename(name)); i += int(os.environ.get("FAKE_STEP", "1"))
 text = "#EXTM3U\n" + "".join("#EXTINF:3.0,\n%s\n" % x for x in names) + "#EXT-X-ENDLIST\n"
 write(pl, text.encode(), tf)

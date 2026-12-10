@@ -92,8 +92,9 @@ class Shipping(ShippingCase):
         p = self.start(segments=-1, delay=0.1)
         self.wait_for(lambda: len(self.segments()) >= 2)
         self.key(p, b"p")
-        time.sleep(1)
-        n = len(self.segments())
+        self.wait_for(lambda: os.path.exists(os.path.join(self.d, "fake.paused")))
+        n = len([f for f in os.listdir(self.copy) if f.startswith("x") and f != "x-1.mp4"])
+        self.wait_for(lambda: len(self.segments()) == n)  # all it wrote before the pause
         time.sleep(1.5)
         self.assertEqual(len(self.segments()), n)
         self.key(p, b"u")
@@ -108,7 +109,7 @@ class Shipping(ShippingCase):
     def test_broken_stdio_stop_position_0_settles(self):
         self.ssh = self.exe("ssh_err", SSH_ERR)
         probed = os.path.join(self.d, "probed")
-        self.stop_after_segment(1, ("-g", "72"), delay=2, env={"FAKE_PROBED": probed})
+        self.stop_after_segment(1, ("-g", "72"), env={"FAKE_PROBED": probed})
         self.assertTrue(os.path.exists(probed))
         self.assert_entry(X, 2)
 
