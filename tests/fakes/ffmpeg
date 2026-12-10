@@ -9,6 +9,10 @@
 import os, random, sys, threading, time
 WHOLE = b"#WHOLE#"
 a = sys.argv[1:]
+def put(path, text):  # whole or not at all: the tests read these while a new job rewrites them
+    with open(path + ".tmp", "w") as f:
+        f.write(text)
+    os.rename(path + ".tmp", path)
 if a[-1] == "-":  # the prefetch twin: records itself next to $FAKE_PID, then sleeps $FAKE_TWIN_SLEEP
     import signal
     t = os.path.join(os.path.dirname(os.environ["FAKE_PID"]), "twin.")
@@ -20,20 +24,15 @@ if a[-1] == "-":  # the prefetch twin: records itself next to $FAKE_PID, then sl
         except OSError:
             return False
     fds = " ".join("%d=%s" % (x, os.readlink("/proc/self/fd/%d" % x)) for x in range(10) if isopen(x))
-    with open(t + "fds", "w") as f:
-        f.write(fds)
-    with open(t + "argv", "w") as f:
-        f.write("\0".join(a))
-    with open(t + "pid", "w") as f:
-        f.write(str(os.getpid()))
+    put(t + "fds", fds)
+    put(t + "argv", "\0".join(a))
+    put(t + "pid", str(os.getpid()))
     if os.environ.get("FAKE_TWIN_NOISE"):
         os.write(1, b"twin stdout\n"); os.write(2, b"twin stderr\n")
     time.sleep(float(os.environ.get("FAKE_TWIN_SLEEP", "0")))
     sys.exit(int(os.environ.get("FAKE_TWIN_RC", "0")))
-with open(os.environ["FAKE_PID"], "w") as f:
-    f.write(str(os.getpid()))
-with open(os.environ["FAKE_ARGV"], "w") as f:
-    f.write("\0".join(a))
+put(os.environ["FAKE_PID"], str(os.getpid()))
+put(os.environ["FAKE_ARGV"], "\0".join(a))
 opt = lambda k: a[a.index(k) + 1] if k in a else None
 pl, pat, init = a[-1], opt("-hls_segment_filename"), opt("-hls_fmp4_init_filename")
 tf = "temp_file" in (opt("-hls_flags") or "")
