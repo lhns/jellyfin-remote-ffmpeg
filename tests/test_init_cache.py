@@ -110,8 +110,8 @@ class InitCache(ShippingCase):
         self.assertEqual(self.entries(), [])
 
     def test_stop_after_segment_1_stores_verified(self):
-        # A resume: Jellyfin stops the position-0 job right after segment 1, before segment 2
-        # (slow segments: 2 is not done when the stop reaches the worker).
+        # Stopped right after segment 1, before segment 2 (slow segments: 2 is not done when the
+        # stop reaches the worker).
         probed = os.path.join(self.d, "probed")
         self.stop_after_segment(1, ("-g", "72"), delay=2, env={"FAKE_PROBED": probed})
         self.assertTrue(os.path.exists(probed))  # stored by the length check, not segment 2

@@ -274,9 +274,6 @@ if [ -n "$init" ] && [ -n "$s0" ] && [ -z "$ss" ] && [ -n "$st" ] && [ -n "$in" 
     break
   done
 fi
-# A miss links init and segments 0-2 aside as they ship; an entry (<key>.<depth>) appears by
-# renaming a dir of links once its last segment is known whole (README.md, "Init cache"): ffmpeg
-# renames a cut-short last segment into place. A mismatch on a hit (bad) stops all commits.
 # An entry of this key at depth $1 or deeper exists.
 have() {
   y=3
@@ -290,8 +287,9 @@ prune() {
   while [ $y -gt 1 ] && [ ! -e "$ic/$key.$y" ]; do y=$((y - 1)); done
   while [ $y -gt 1 ]; do y=$((y - 1)); rm -rf "$ic/$key.$y"; done
 }
-# Never replaces an entry with a shallower one: a deeper one, also a concurrent job's that
-# appears during the rename, replaces the shallower ones.
+# A miss links init and segments 0-2 aside as they ship; entry <key>.$1 is a renamed dir of links,
+# made once its last segment is known whole (README.md, "Init cache"). Never over a deeper one;
+# a mismatch on a hit (bad) stops all commits.
 commit() {
   [ ! -e "$ic/.$$/bad" ] && ! have "$1" || return 0
   rm -rf "$ic/.$$c"
@@ -312,8 +310,8 @@ whole() {
     printf '%s\n' "$x" | awk -v t="$ht" -v g="$kg" \
       '$1 != "" { s += $1; n++ } END { exit !(n && s + s / n / 2 >= t && (!g || n % g == 0)) }'
 }
-# At the end of the job: every staged segment below the last one has had its commit (its
-# successor exists), so only the last staged one needs the length check.
+# Each staged segment below the last one had its commit when its successor arrived: only the
+# last one needs the length check.
 settle() {
   [ -n "$key" ] || return 0
   prune

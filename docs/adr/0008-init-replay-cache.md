@@ -25,8 +25,7 @@ How it works, its key and its bounds: [README.md, "Init cache"](../../README.md#
 - **Bounded in size and in time**: the stop path's checks must fit inside the relay's 5 s
   ([0003](0003-remote-ffmpeg-dies-with-its-client.md)).
 - **Amended 2026-12-10: an entry may hold only segment 0, and a later job of the same key deepens
-  it**, never the reverse: a resume stops its position-0 job before segment 1 is whole. A start
-  at 0 on such an entry waits for its own ffmpeg's segment 1.
+  it**, never the reverse: a resume stops its position-0 job before segment 1 is whole.
 
 ## Consequences
 
