@@ -5,6 +5,12 @@ when tagging.
 
 ## [Unreleased]
 
+- Jellyfin's font extraction before a subtitle burn-in (`-dump_attachment:t ""`) runs locally,
+  so the fonts land in Jellyfin's attachment folder; on the worker they were written to the ssh
+  user's home and Jellyfin never got them. For a file without attachment streams the wrapper
+  answers at once after a local ffprobe, in about 0.3 s instead of 1.4–2.1 s, before every
+  burn-in start and seek (README.md, "Font extraction").
+
 ## [0.1.1]
 
 - The worker pre-warms its CUDA kernels in the background after sshd starts, so the first

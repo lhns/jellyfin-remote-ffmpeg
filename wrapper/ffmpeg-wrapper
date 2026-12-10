@@ -42,6 +42,20 @@ fi
 
 run_local() { exec "$localdir/$self" "$@"; }           # CPU fallback
 
+# Jellyfin's font extraction before a burn-in, exact shape only (README.md, "Font extraction").
+# It dumps into Jellyfin's working directory, which the worker lacks, so it runs locally. With no
+# attachment stream it would write nothing and exit 0. A failed or unsure probe: as any other call.
+if [ "$self" = ffmpeg ] && [ $# = 10 ] && [ "$1" = -dump_attachment:t ] && [ -z "$2" ] && [ "$3" = -y ] &&
+  [ "$4" = -i ] && [ "$6" = -t ] && [ "$7" = 0 ] && [ "$8" = -f ] && [ "$9" = null ] && [ "${10}" = null ] &&
+  case $5 in file:/*) [ -f "${5#file:}" ];; *) false;; esac &&
+  s=$(timeout 5 "$localdir/ffprobe" -v error -show_entries stream=codec_type -of csv=p=0 "$5" </dev/null 2>/dev/null)
+then
+  case $s in
+    *attachment*) run_local "$@";;
+    *audio*|*video*) exit 0;;                           # without either, ffmpeg would exit 1
+  esac
+fi
+
 # No worker configured -> straight to local (safe default / disable switch).
 [ -n "$worker" ] || run_local "$@"
 

@@ -55,11 +55,11 @@ so even the pre-warm finds it compiled; that is optional.
 
 ## Remote ffmpeg
 
-Every ffmpeg or ffprobe call first runs `ffmpeg -version` on the worker and runs the local binary
-with the same arguments if that fails, except a hardware call: one with a hardware option
-(`-init_hw_device`, `-hwaccel*`, `-filter_hw_device`) or a hardware codec or filter (`*_nvenc`,
-`*_cuvid`, `*_qsv`, `*_vaapi`, `*_cuda`, `*_opencl`, `hwupload`, `hwdownload`) in any argument
-but the inputs and the output. That exits 1 at once with `ffmpeg-wrapper: GPU worker
+Every ffmpeg or ffprobe call but the font extraction (next section) first runs `ffmpeg -version`
+on the worker and runs the local binary with the same arguments if that fails, except a hardware
+call: one with a hardware option (`-init_hw_device`, `-hwaccel*`, `-filter_hw_device`) or a
+hardware codec or filter (`*_nvenc`, `*_cuvid`, `*_qsv`, `*_vaapi`, `*_cuda`, `*_opencl`,
+`hwupload`, `hwdownload`) in any argument but the inputs and the output. That exits 1 at once with `ffmpeg-wrapper: GPU worker
 unreachable; not running a hardware transcode locally`. Jellyfin's startup probes
 (`-hwaccel_flags +<flag>` on a null source, `-init_hw_device vaapi=…` and `drm=…`/`vulkan=…`
 with no input) still run locally, matched by their exact shape: refused, Jellyfin would turn the
@@ -87,6 +87,32 @@ feature off until it restarts. An empty `FFMPEG_SSH_WORKER` runs everything loca
 
 Not covered: a worker that loses its client without a TCP close keeps the transcode until sshd's
 keepalive (15 s × 4) notices.
+
+## Font extraction
+
+Before every transcode that burns in subtitles, seeks included, Jellyfin (10.11, 12.4) runs
+`ffmpeg -dump_attachment:t "" -y -i file:<media> -t 0 -f null null` in its attachment folder,
+to extract the fonts an MKV carries for ASS rendering. It does so whenever the file lists an
+attachment not yet in that folder, and it also lists image attachments (cover art), which this
+call never writes, so for such a file it repeats on every start.
+
+That exact argv runs locally, never on the worker: `-dump_attachment:t ""` writes into the
+working directory, and Jellyfin's is not on the worker (there the fonts landed in the ssh user's
+home and Jellyfin got none). First the local ffprobe lists the file's stream types (`timeout 5`):
+
+- **No `attachment` stream, at least one audio or video stream**: the wrapper exits 0 without
+  running anything. ffmpeg would write nothing and exit 0 too; Jellyfin reads only the exit code
+  and that its folder still exists. ffprobe opens the file with the same library and defaults,
+  so it sees the streams the dump would; a font after the clusters is found through the SeekHead
+  without reading there.
+- **An `attachment` stream**: the call runs unchanged on the local ffmpeg, and the fonts land
+  where Jellyfin looks.
+- **Anything else** (ffprobe fails or times out, no audio or video, the input not a local regular
+  file): the call goes the usual way.
+
+Other attachment calls (one attachment by index, DVD/Blu-ray concat inputs, 12.4's form for a
+file without audio or video) still go to the worker. They name paths in Jellyfin's attachment
+folder too, so they cannot deliver there; open.
 
 ## Segment shipping
 
@@ -202,6 +228,10 @@ reason for the decision named.
   measure because Jellyfin serves segment 0 once segment 1 exists; segment 0 alone gained 0.14 s.
   A mapped subtitle stream with `-map 0` kept a twin reading 722 MB in 15 s, hence the own-streams
   rule.
+- **Font extraction**: for a 4K remux without attachment streams (17 streams, an image attachment),
+  the call took 1.4–2.1 s through the worker and 0.28–0.38 s with the local ffprobe's answer, in
+  the Jellyfin pod. On a generated 305 MB 4K HEVC file, run locally: 0.82–2.39 s against
+  0.12–0.17 s.
 - **Keepalives**: a worker lost without a TCP close ends its calls in about 40 s, not at the
   ~15 min TCP timeout.
 - **Throughput**: every playback byte passes through the one ControlMaster connection, about
@@ -221,8 +251,9 @@ reason for the decision named.
 ## Development
 
 - `tests/test_*.py`: the wrapper against stubs (ssh that runs the remote command locally, the
-  fake ffmpeg and ffprobe in `tests/fakes/`, which write like ffmpeg's HLS muxer). Runs in each
-  listed Jellyfin image: `tests/run-unit.sh <image>`.
+  fake ffmpeg and ffprobe in `tests/fakes/`, which write like ffmpeg's HLS muxer); the font
+  extraction tests also against the image's own ffmpeg. Runs in each listed Jellyfin image:
+  `tests/run-unit.sh <image>`.
 - `tests/smoke.sh`: both images built, the wrapper image mounted into each listed Jellyfin image,
   the worker's entrypoint (sshd at once, the pre-warm in the background).
 - `tests/e2e/run.sh`: a real Jellyfin, the wrapper image, the worker image and a generated movie;

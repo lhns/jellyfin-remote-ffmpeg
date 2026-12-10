@@ -1,7 +1,7 @@
 # 0006 — A bounded pre-flight on every call, and the local binary as fallback
 
 - Status: Accepted
-- Date: 2026-12-09, amended 2026-12-09
+- Date: 2026-12-09, amended 2026-12-09, 2026-12-10
 
 ## Context
 
@@ -21,6 +21,9 @@ a failed playback, and its library scans run ffprobe constantly.
 - **Amended 2026-12-09: a hardware call never falls back.** After a failed pre-flight, an ffmpeg
   call with a hardware option, codec or filter exits 1 with one stderr line; only software calls
   run locally. The detection is a denylist (README.md, "Remote ffmpeg").
+- **Amended 2026-12-10: Jellyfin's font extraction runs locally, without a pre-flight**, matched
+  by its exact argv: it writes into Jellyfin's working directory. A local ffprobe that finds no
+  attachment stream answers it with exit 0 instead (README.md, "Font extraction").
 
 ## Consequences
 
