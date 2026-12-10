@@ -245,10 +245,21 @@ class ShippingCase(unittest.TestCase):
         with open(os.path.join(self.d, "fake.argv")) as f:
             return f.read().endswith("/%s.m3u8" % name)
 
-    def stop_after_segment(self, n, extra=(), delay=0.3, env=None, name=X):
-        """q once segment n (-1: the init) has arrived; returns the seconds from the PID's exit to a
-        clean worker."""
-        p = self.start(segments=-1, delay=delay, name=name, inp=self.media(), extra=extra, env=env)
+    def gate(self, through):
+        """A FAKE_GATE dir that lets segments 0 to `through` finish; let_through opens more."""
+        os.makedirs(os.path.join(self.d, "gate"), exist_ok=True)
+        for n in range(through + 1):
+            self.let_through(n)
+        return os.path.join(self.d, "gate")
+
+    def let_through(self, n):
+        open(os.path.join(self.d, "gate", str(n)), "w").close()
+
+    def stop_after_segment(self, n, extra=(), env=None, name=X):
+        """q once segment n (-1: the init) has arrived, while segment n + 1 is held unfinished;
+        returns the seconds from the PID's exit to a clean worker."""
+        env = dict(env or {}, FAKE_GATE=self.gate(n))
+        p = self.start(segments=-1, delay=0.3, name=name, inp=self.media(), extra=extra, env=env)
         self.wait_for(lambda: name + "%d.mp4" % n in self.files())
         self.key(p, b"q\n")
         self.assertEqual(p.wait(timeout=30), 0)
