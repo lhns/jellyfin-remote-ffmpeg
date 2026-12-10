@@ -5,6 +5,12 @@ when tagging.
 
 ## [Unreleased]
 
+- Attachment extraction (`-dump_attachment`) runs on the local ffmpeg: on the worker the fonts
+  were written to the ssh user's home and Jellyfin never got them, and 12.4's per-attachment
+  extraction failed. Jellyfin's extraction before every burn-in start and seek is answered in
+  about 0.3 s instead of 1.4–2.1 s when the file has no attachment stream (README.md, "Font
+  extraction").
+
 ## [0.1.1]
 
 - The worker pre-warms its CUDA kernels in the background after sshd starts, so the first

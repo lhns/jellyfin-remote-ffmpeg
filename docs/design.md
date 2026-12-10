@@ -25,6 +25,7 @@ tests/
   test_init_cache.py       unit tests: the init cache
   test_links.py            unit tests: N+1 links
   test_twin.py             unit tests: the prefetch twin
+  test_fonts.py            unit tests: font extraction, also against the image's own ffmpeg
   helpers.py               the shipping tests' fixtures and stubs
   fakes/                   fake ffmpeg and ffprobe for the remote side
   run-unit.sh              runs the unit tests inside a given Jellyfin image

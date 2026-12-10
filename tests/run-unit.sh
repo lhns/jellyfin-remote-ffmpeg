@@ -6,6 +6,6 @@ image=$1
 cd "$(dirname "$0")/.."
 if [ "${TAR_STDIN:-}" = 1 ]; then cat; else git archive HEAD; fi | docker run --rm -i --entrypoint sh "$image" -c '
 set -eu
-apt-get update -qq >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 >/dev/null
+apt-get update -qq >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 mkvtoolnix >/dev/null
 mkdir /src && tar -x -C /src && cd /src
 python3 -m unittest discover -s tests -p "test_*.py" -v'
