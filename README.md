@@ -182,9 +182,14 @@ of the same file with the same arguments ships them before ffmpeg has produced a
 
 - **Key**: the command line without this job's paths and playlist name; size, mtime, inode and
   ctime of every input and of ffmpeg; the boot id.
-- **Hit**: ships the entry's files first, then runs ffmpeg with unchanged arguments and drops
-  ffmpeg's own copies of them. A copy known whole (the init, or a segment whose successor exists,
-  from an ffmpeg that did not fail) that differs from the entry's removes the entry for good.
+- **Hit**: starts ffmpeg with unchanged arguments and, while it starts, ships the entry's files;
+  ffmpeg's output follows, minus its own copies of the replayed files. Each copy is held until
+  it is known whole (the init at once, a segment once its successor arrives, from an ffmpeg that
+  did not fail) and compared with the entry's; if it differs, the entry goes for good and the job
+  stores nothing.
+- **Deterministic encoders only**: two runs of the same job must give the same bytes. NVENC does;
+  libx264 with several threads does not, and then every hit evicts its entry: the cache is off,
+  never wrong. The end-to-end test pins Jellyfin's encoder to one thread for that reason.
 - **Entries**: a miss links the files aside as they ship; an entry appears, by renaming a dir of
   links, once its last segment is known whole: segment N+1 exists, or, when the job ends,
   ffprobe finds segment N at least `-hls_time` long. That holds only with keyframes forced at

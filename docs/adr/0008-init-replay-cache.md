@@ -26,6 +26,10 @@ How it works, its key and its bounds: [README.md, "Init cache"](../../README.md#
   ([0003](0003-remote-ffmpeg-dies-with-its-client.md)).
 - **Amended 2026-12-10: an entry may hold only segment 0, and a later job of the same key deepens
   it**, never the reverse: a resume stops its position-0 job before segment 1 is whole.
+- **Amended 2026-12-10: a hit starts ffmpeg first and ships the replay meanwhile, and compares
+  every replayed segment** with ffmpeg's own copy, held until its successor exists; a mismatch
+  evicts the entry. The compare assumes a deterministic encoder: with one that is not, every hit
+  evicts, so the cache is off, not wrong.
 
 ## Consequences
 

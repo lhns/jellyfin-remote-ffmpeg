@@ -109,6 +109,18 @@ if play c 0 i,s0,s1; then
   fi
 else fail "c: second start (see $OUT/client.log)"; fi
 
+# c2. a hit compares ffmpeg's own copies of the replayed segments, held until their successors exist:
+# the client reads past them (segments 3 and 4 are ffmpeg's own), so the compares are done, and the
+# entry must survive them (a deterministic encoder, README.md "Init cache")
+if play c2 0 i,s0,s1,s2,s3,s4; then
+  if [ "$(shas "$work/c2.txt" | grep -E '^(init|seg0|seg1|seg2) ')" = "$(shas "$work/a.txt")" ]; then
+    pass "c2: replayed segments equal case a's"; else fail "c2: bytes differ from case a"; fi
+else fail "c2: start at 0 (see $OUT/client.log)"; fi
+if wait_worker '[ "$(ls -A /var/cache/ffmpeg-ship)" = init ]' &&
+  grep -Eq '^[0-9a-f]{64}\.[23]$' <<<"$(wexec 'ls /var/cache/ffmpeg-ship/init/v2')"; then
+  pass "c2: the compares kept the init cache entry"
+else fail "c2: init cache entry evicted: $(wexec 'ls -A /var/cache/ffmpeg-ship/init/v2' 2>&1 | tr '\n' ' ')"; fi
+
 # d. seek to 60 s
 if play d 60 i,sN+0,sN+1; then pass "d: start at 60 s: init + two segments are 200"; else fail "d: start at 60 s (see $OUT/client.log)"; fi
 

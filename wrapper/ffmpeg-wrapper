@@ -235,9 +235,9 @@ ${a#file:}"
   set -- "$@" "$a"
   p=$a
 done
-# Init cache (README.md, "Init cache"): a position-0 fMP4 job first replays the cached init and
-# the entry's first 1-3 segments (its depth); ffmpeg's own copies of them are dropped. ffmpeg
-# always runs.
+# Init cache (README.md, "Init cache"): a position-0 fMP4 job replays the cached init and the
+# entry's first 1-3 segments (its depth) while ffmpeg starts; ffmpeg's own copies of them are
+# dropped. ffmpeg always runs.
 key='' hit='' hk='' s0='' s1='' s2='' s3='' fp=${ff%/*}/ffprobe
 case $sp in
   *%d*) x=${sp%%"%d"*} y=${sp#*"%d"} s0=${x}0$y s1=${x}1$y s2=${x}2$y s3=${x}3$y;;
@@ -266,14 +266,15 @@ if [ -n "$init" ] && [ -n "$s0" ] && [ -z "$ss" ] && [ -n "$st" ] && [ -n "$in" 
       rm -f "$d/i" "$d/0" "$d/1" "$d/2"; continue
     fi
     touch -c "$ic/$key.$x"
-    put "$d/i" "$init" && put "$d/0" "$s0" && { [ $x = 1 ] || put "$d/1" "$s1"; } &&
-      { [ $x != 3 ] || put "$d/2" "$s2"; } || exit 1
-    hit=$x hk=$key.$x
+    hit=$x hk=$key.$x                                       # shipped once ffmpeg runs, below
     # A shallower hit keeps the key: its own next segments, once whole, deepen the entry.
     if [ $x = 3 ] || ! { mkdir -p "$ic/.$$" && lnd "$ic/$hk" $x "$ic/.$$"; }; then key=; fi
     break
   done
 fi
+# A miss links init and segments 0-2 aside as they ship; an entry (<key>.<depth>) appears by
+# renaming a dir of links once its last segment is known whole (README.md, "Init cache"): ffmpeg
+# renames a cut-short last segment into place. A mismatch on a hit (bad) stops all commits.
 # An entry of this key at depth $1 or deeper exists.
 have() {
   y=3
@@ -287,9 +288,8 @@ prune() {
   while [ $y -gt 1 ] && [ ! -e "$ic/$key.$y" ]; do y=$((y - 1)); done
   while [ $y -gt 1 ]; do y=$((y - 1)); rm -rf "$ic/$key.$y"; done
 }
-# A miss links init and segments 0-2 aside as they ship; entry <key>.$1 is a renamed dir of links,
-# made once its last segment is known whole (README.md, "Init cache"). Never over a deeper one;
-# a mismatch on a hit (bad) stops all commits.
+# Never replaces an entry with a shallower one: a deeper one, also a concurrent job's that
+# appears during the rename, replaces the shallower ones.
 commit() {
   [ ! -e "$ic/.$$/bad" ] && ! have "$1" || return 0
   rm -rf "$ic/.$$c"
@@ -310,8 +310,8 @@ whole() {
     printf '%s\n' "$x" | awk -v t="$ht" -v g="$kg" \
       '$1 != "" { s += $1; n++ } END { exit !(n && s + s / n / 2 >= t && (!g || n % g == 0)) }'
 }
-# Each staged segment below the last one had its commit when its successor arrived: only the
-# last one needs the length check.
+# At the end of the job: every staged segment below the last one has had its commit (its
+# successor exists), so only the last staged one needs the length check.
 settle() {
   [ -n "$key" ] || return 0
   prune
@@ -351,11 +351,27 @@ exec 5<&0
 "$@" <&5 >&2 5<&- &
 f=$!
 exec 5<&-
+# On a hit ffmpeg already runs, so its start overlaps this transfer. Its output is shipped only
+# after: the entry's files come first, and no one else writes the session.
+replay() {
+  put "$d/i" "$init" && put "$d/0" "$s0" && { [ "$hit" = 1 ] || put "$d/1" "$s1"; } &&
+    { [ "$hit" != 3 ] || put "$d/2" "$s2"; }
+}
+if [ -n "$hit" ] && ! replay; then kill -9 "$f" 2>/dev/null; unprefetch; exit 1; fi
 (
   set -f
   IFS='
 '
-  rc=0
+  rc=0 px=
+  # ffmpeg's own copy ($d/o) of replayed file $pn, now known whole, must equal the entry's, or the
+  # entry goes for good. Not after ffmpeg failed.
+  check() {
+    if [ "$rc" = 0 ] && [ -e "$ic/$hk/$pn" ] && ! cmp -s "$d/o" "$ic/$hk/$pn"; then
+      rm -rf "$ic/${hk:?}"
+      [ -z "$key" ] || : >"$ic/.$$/bad"
+    fi
+    rm -f "$d/o"; px=
+  }
   stage() {
     case $1 in
       "$init") n=i;; "$s0") n=0;;
@@ -379,20 +395,20 @@ exec 5<&-
         "$init") [ "$1" = 1 ] || [ "$name" != "$list" ] || continue;;
       esac
       mv "$d/out/$name" "$d/f" || return
-      # A replayed name: ffmpeg's own copy, once known whole (the init; a segment whose successor
-      # exists, unless ffmpeg failed), must equal the entry's, or the entry goes.
+      # A replayed name is not shipped; ffmpeg's copy is held until known whole (the init at
+      # once, a segment once its successor arrives, before that successor can deepen the entry)
+      # and checked.
       if [ -n "$hit" ]; then
+        [ "$name" != "$px" ] || check
         case $name in
           "$init") n=i x=;; "$s0") n=0 x=$s1;; "$s1") n=1 x=$s2;; "$s2") n=2 x=$s3;; *) n=;;
         esac
         case $n in [0-9]) [ "$n" -lt "$hit" ] || n=;; esac
         if [ -n "$n" ]; then
-          if [ "$rc" = 0 ] && { [ -z "$x" ] || [ -e "$d/out/$x" ]; } && [ -e "$ic/$hk/$n" ] &&
-            ! cmp -s "$d/f" "$ic/$hk/$n"; then
-            rm -rf "$ic/${hk:?}"
-            [ -z "$key" ] || : >"$ic/.$$/bad"
-          fi
-          rm "$d/f"; continue
+          mv "$d/f" "$d/o" || return
+          pn=$n px=$x
+          [ -n "$x" ] || check
+          continue
         fi
       fi
       [ -z "$key" ] || stage "$name"

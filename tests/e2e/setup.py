@@ -42,6 +42,15 @@ st, a = rq("POST", "/Users/AuthenticateByName", {"Username": "e2e", "Pw": "e2epw
 if st != 200:
     sys.exit(f"login failed: {st} {a}")
 tok = a["AccessToken"]
+# One encoder thread: libx264 is then byte-stable, which the init cache's compare needs (README.md,
+# "Init cache"). Several threads give other bytes on every run, and every hit would evict.
+st, enc = rq("GET", "/System/Configuration/encoding", tok=tok)
+if st != 200:
+    sys.exit(f"encoding options: {st} {enc}")
+enc["EncodingThreadCount"] = 1
+st, r = rq("POST", "/System/Configuration/encoding", enc, tok=tok)
+if st not in (200, 204):
+    sys.exit(f"encoding options: {st} {r}")
 st, r = rq("POST", "/Library/VirtualFolders?name=Movies&collectionType=movies&refreshLibrary=true",
            {"LibraryOptions": {"PathInfos": [{"Path": "/media/movies"}], "EnableRealtimeMonitor": False}}, tok=tok)
 if st not in (200, 204):
