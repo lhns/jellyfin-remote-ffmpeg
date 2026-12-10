@@ -245,10 +245,11 @@ class ShippingCase(unittest.TestCase):
         with open(os.path.join(self.d, "fake.argv")) as f:
             return f.read().endswith("/%s.m3u8" % name)
 
-    def stop_after_segment(self, n, extra=(), delay=0.3, env=None):
-        """q once segment n has arrived; returns the seconds from the PID's exit to a clean worker."""
-        p = self.start(segments=-1, delay=delay, name=X, inp=self.media(), extra=extra, env=env)
-        self.wait_for(lambda: X + "%d.mp4" % n in self.files())
+    def stop_after_segment(self, n, extra=(), delay=0.3, env=None, name=X):
+        """q once segment n (-1: the init) has arrived; returns the seconds from the PID's exit to a
+        clean worker."""
+        p = self.start(segments=-1, delay=delay, name=name, inp=self.media(), extra=extra, env=env)
+        self.wait_for(lambda: name + "%d.mp4" % n in self.files())
         self.key(p, b"q\n")
         self.assertEqual(p.wait(timeout=30), 0)
         t = time.time()

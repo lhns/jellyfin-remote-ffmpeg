@@ -236,7 +236,7 @@ ${a#file:}"
   p=$a
 done
 # Init cache (README.md, "Init cache"): a position-0 fMP4 job first replays the cached init and
-# segments 0, 1 and, in a depth-3 entry, 2; ffmpeg's own copies of them are dropped. ffmpeg
+# the entry's first 1-3 segments (its depth); ffmpeg's own copies of them are dropped. ffmpeg
 # always runs.
 key='' hit='' hk='' s0='' s1='' s2='' s3='' fp=${ff%/*}/ffprobe
 case $sp in
@@ -249,6 +249,10 @@ if [ -n "$ht" ] && [ -z "$vc" ]; then
 else
   kg=
 fi
+# Links the init and the first $2 segments of dir $1 into dir $3.
+lnd() {
+  ln "$1/i" "$1/0" "$3/" && { [ "$2" -lt 2 ] || ln "$1/1" "$3/"; } && { [ "$2" -lt 3 ] || ln "$1/2" "$3/"; }
+}
 if [ -n "$init" ] && [ -n "$s0" ] && [ -z "$ss" ] && [ -n "$st" ] && [ -n "$in" ] && x=$(
      IFS='
 '
@@ -257,39 +261,48 @@ if [ -n "$init" ] && [ -n "$s0" ] && [ -z "$ss" ] && [ -n "$st" ] && [ -n "$in" 
      cat /proc/sys/kernel/random/boot_id); then
   key=$(printf '%s\n' "$k" "$x" | sha256sum) key=${key%% *}
   # Links: an entry is never changed, only replaced or removed, and a link keeps the bytes.
-  for x in 3 2; do
-    if ! ln "$ic/$key.$x/i" "$ic/$key.$x/0" "$ic/$key.$x/1" "$d/" 2>/dev/null ||
-      { [ $x = 3 ] && ! ln "$ic/$key.$x/2" "$d/" 2>/dev/null; }; then
-      rm -f "$d/i" "$d/0" "$d/1"; continue
+  for x in 3 2 1; do
+    if ! lnd "$ic/$key.$x" $x "$d" 2>/dev/null; then
+      rm -f "$d/i" "$d/0" "$d/1" "$d/2"; continue
     fi
     touch -c "$ic/$key.$x"
-    put "$d/i" "$init" && put "$d/0" "$s0" && put "$d/1" "$s1" &&
-      { [ $x = 2 ] || put "$d/2" "$s2"; } || exit 1
+    put "$d/i" "$init" && put "$d/0" "$s0" && { [ $x = 1 ] || put "$d/1" "$s1"; } &&
+      { [ $x != 3 ] || put "$d/2" "$s2"; } || exit 1
     hit=$x hk=$key.$x
-    # A depth-2 hit keeps the key: its own segment 2, once whole, makes the entry depth 3.
-    if [ $x = 3 ]; then key=; elif ! { mkdir -p "$ic/.$$" && ln "$ic/$hk/i" "$ic/$hk/0" \
-      "$ic/$hk/1" "$ic/.$$/"; }; then key=; fi
+    # A shallower hit keeps the key: its own next segments, once whole, deepen the entry.
+    if [ $x = 3 ] || ! { mkdir -p "$ic/.$$" && lnd "$ic/$hk" $x "$ic/.$$"; }; then key=; fi
     break
   done
 fi
-# A miss links init and segments 0-2 aside as they ship; an entry (<key>.<depth>) appears by
-# renaming a dir of links once its last segment is known whole (README.md, "Init cache"): ffmpeg
-# renames a cut-short last segment into place. A mismatch on a hit (bad) stops all commits.
+# An entry of this key at depth $1 or deeper exists.
+have() {
+  y=3
+  while [ $y -ge "$1" ]; do [ -e "$ic/$key.$y" ] && return 0; y=$((y - 1)); done
+  return 1
+}
+# Removes the entries of this key shallower than its deepest. Also run by settle: a stop's TERM
+# can cut a commit short between its rename and its prune.
+prune() {
+  y=3
+  while [ $y -gt 1 ] && [ ! -e "$ic/$key.$y" ]; do y=$((y - 1)); done
+  while [ $y -gt 1 ]; do y=$((y - 1)); rm -rf "$ic/$key.$y"; done
+}
+# A miss links init and segments 0-2 aside as they ship; entry <key>.$1 is a renamed dir of links,
+# made once its last segment is known whole (README.md, "Init cache"). Never over a deeper one;
+# a mismatch on a hit (bad) stops all commits.
 commit() {
-  [ ! -e "$ic/.$$/bad" ] && [ ! -e "$ic/$key.3" ] && { [ "$1" = 3 ] || [ ! -e "$ic/$key.2" ]; } ||
-    return 0
+  [ ! -e "$ic/.$$/bad" ] && ! have "$1" || return 0
   rm -rf "$ic/.$$c"
-  mkdir "$ic/.$$c" && ln "$ic/.$$/i" "$ic/.$$/0" "$ic/.$$/1" "$ic/.$$c/" &&
-    { [ "$1" = 2 ] || ln "$ic/.$$/2" "$ic/.$$c/"; } &&
+  mkdir "$ic/.$$c" && lnd "$ic/.$$" "$1" "$ic/.$$c" &&
     [ "$(du -sk --apparent-size "$ic/.$$c" | cut -f1)" -le 204800 ] &&
-    mv -T "$ic/.$$c" "$ic/$key.$1" 2>/dev/null &&
-    { [ "$1" = 2 ] || rm -rf "$ic/$key.2"; }
+    mv -T "$ic/.$$c" "$ic/$key.$1" 2>/dev/null
   rm -rf "$ic/.$$c"
+  prune
   # shellcheck disable=SC2011  # entry names are hex
   (cd "$ic" && ls -t | xargs -r du -sk --apparent-size -- | awk '{ t += $1 } t > 2097152 { print $2 }' |
     while read -r e; do rm -rf "${e:?}"; done)
 }
-# Each probe gets 1 s and fails closed, so a stop's settle stays well inside the relay's 5 s.
+# The probe gets 1 s and fails closed, so a stop's settle stays well inside the relay's 5 s.
 whole() {
   [ -e "$ic/.$$/$1" ] && cat "$ic/.$$/i" "$ic/.$$/$1" >"$ic/.$$/p" &&
     x=$(timeout 1 "$fp" -v error -select_streams v:0 -show_entries packet=duration_time -of csv=p=0 \
@@ -297,13 +310,14 @@ whole() {
     printf '%s\n' "$x" | awk -v t="$ht" -v g="$kg" \
       '$1 != "" { s += $1; n++ } END { exit !(n && s + s / n / 2 >= t && (!g || n % g == 0)) }'
 }
+# Each staged segment below the last one had its commit when its successor arrived: only the
+# last one needs the length check.
 settle() {
-  [ -n "$key" ] && [ -n "$kg" ] && [ ! -e "$ic/.$$/bad" ] && [ ! -e "$ic/$key.3" ] || return 0
-  if [ -e "$ic/$key.2" ]; then
-    whole 2 && commit 3
-  elif whole 0 && whole 1; then
-    if whole 2; then commit 3; else commit 2; fi
-  fi
+  [ -n "$key" ] || return 0
+  prune
+  [ -n "$kg" ] && [ ! -e "$ic/.$$/bad" ] || return 0
+  for n in 2 1 0; do [ -e "$ic/.$$/$n" ] && break; done
+  have $((n + 1)) || ! whole "$n" || commit $((n + 1))
 }
 # Prefetch twin (README.md, "Prefetch twin"). $1 = 1 runs it, else only checks. Allowlist: an
 # unknown option is never copied, and anything unexpected starts no twin.
@@ -344,7 +358,8 @@ exec 5<&-
   rc=0
   stage() {
     case $1 in
-      "$init") n=i;; "$s0") n=0;; "$s1") n=1;;
+      "$init") n=i;; "$s0") n=0;;
+      "$s1") commit 1; n=1;;
       "$s2") commit 2; n=2;;
       "$s3") commit 3; key=; return 0;;
       *) return 0;;
@@ -368,9 +383,9 @@ exec 5<&-
       # exists, unless ffmpeg failed), must equal the entry's, or the entry goes.
       if [ -n "$hit" ]; then
         case $name in
-          "$init") n=i x=;; "$s0") n=0 x=$s1;; "$s1") n=1 x=$s2;;
-          "$s2") n=; [ "$hit" = 2 ] || n=2 x=$s3;; *) n=;;
+          "$init") n=i x=;; "$s0") n=0 x=$s1;; "$s1") n=1 x=$s2;; "$s2") n=2 x=$s3;; *) n=;;
         esac
+        case $n in [0-9]) [ "$n" -lt "$hit" ] || n=;; esac
         if [ -n "$n" ]; then
           if [ "$rc" = 0 ] && { [ -z "$x" ] || [ -e "$d/out/$x" ]; } && [ -e "$ic/$hk/$n" ] &&
             ! cmp -s "$d/f" "$ic/$hk/$n"; then

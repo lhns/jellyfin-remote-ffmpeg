@@ -174,10 +174,11 @@ hit the page cache ([ADR 0013](docs/adr/0013-prefetch-twin.md)).
 ## Init cache
 
 An fMP4 client asks for the init file (`<playlist>-1.mp4`) first, and Jellyfin answers with a job
-at position 0 that it serves only once segment 1 exists, even when the client then seeks
-elsewhere. The worker keeps the init and segments 0, 1 and, where known whole, 2 of such jobs in
-`<ship dir>/init/v2/<key>.<depth>`, so the next start of the same file with the same arguments
-ships them before ffmpeg has produced anything ([ADR 0008](docs/adr/0008-init-replay-cache.md)).
+at position 0 that it serves only once segment 0 is in place (segment 1 then exists as a link,
+"N+1 links"), even when the client then seeks elsewhere. The worker keeps the init and the first
+one to three whole segments of such jobs in `<ship dir>/init/v2/<key>.<depth>`, so the next start
+of the same file with the same arguments ships them before ffmpeg has produced anything
+([ADR 0008](docs/adr/0008-init-replay-cache.md)).
 
 - **Key**: the command line without this job's paths and playlist name; size, mtime, inode and
   ctime of every input and of ffmpeg; the boot id.
@@ -185,17 +186,23 @@ ships them before ffmpeg has produced anything ([ADR 0008](docs/adr/0008-init-re
   ffmpeg's own copies of them. A copy known whole (the init, or a segment whose successor exists,
   from an ffmpeg that did not fail) that differs from the entry's removes the entry for good.
 - **Entries**: a miss links the files aside as they ship; an entry appears, by renaming a dir of
-  links, once its last segment is known whole: segment N+1 exists, or, when the job ends (a
-  resume stops it right after segment 1), ffprobe finds it at least `-hls_time` long. That holds
-  only with keyframes forced at every `-hls_time` (Jellyfin's
-  `-force_key_frames expr:gte(t,n_forced*<hls_time>)`) or every `-g` frames (then a segment must
-  also be a multiple of `-g` frames): a cut segment is at least a frame short. Otherwise, and for
-  video copy, only the next-segment rule counts.
-- **Depth 3**: with segments 0–2 cached, a start at 0 is served through segment 2 before ffmpeg
-  has produced any (the replayed 2 links 3, "N+1 links"). Depth 3 replaces depth 2, also from a
-  depth-2 hit whose own segment 2 is whole. Deeper would only cost disk.
+  links, once its last segment is known whole: segment N+1 exists, or, when the job ends,
+  ffprobe finds segment N at least `-hls_time` long. That holds only with keyframes forced at
+  every `-hls_time` (Jellyfin's `-force_key_frames expr:gte(t,n_forced*<hls_time>)`) or every
+  `-g` frames (then a segment must also be a multiple of `-g` frames): a cut segment is at least
+  a frame short. Otherwise, and for video copy, only the next-segment rule counts.
+- **Depth**: 1 to 3 segments. A resume stops its position-0 job once segment 0 is in place, often
+  before segment 1 is whole, so depth 1 is what most resumes leave. Any later job of the key, a
+  hit of depth 1 or 2 included, replaces the entry with a deeper one once its own next segments
+  are whole; a shallower entry never replaces a deeper one. With depth 3 a start at 0 is served
+  through segment 2 before ffmpeg has produced any (the replayed 2 links 3). Deeper would only
+  cost disk.
+- **Trade-off of depth 1**: a resume needs only the init and is fully served. A start at 0 gets
+  segment 0 at once but segment 1 only from its own ffmpeg, which still has to start and encode
+  two segments; the player can rebuffer around second 3. Segment 1 comes about when a miss would
+  serve it, and the same job deepens the entry.
 - **Bounds**: entries over 200 MB are not kept, and the least recently used go once the cache
-  passes 2 GiB. Each ffprobe in the stop path gets 1 s and fails closed.
+  passes 2 GiB. The one ffprobe in the stop path gets 1 s and fails closed.
 
 ## Measured
 
@@ -216,6 +223,10 @@ reason for the decision named.
 - **Init cache** ([0008](docs/adr/0008-init-replay-cache.md)): a resume reached READY in 5.7 s on a
   hit against 8.4 s on a miss. Jellyfin serves the init of a position-0 job only once segment 1
   exists, 5.8 s after the request without the cache.
+- **Depth-1 entries** (local test, end-to-end setup: Jellyfin 12.4, libx264 on CPU, 720p, no
+  CUDA init): 3 of 3 resumes left a depth-1 entry. A start at 0 on one got segment 0 0.5–0.7 s
+  after the playlist and segment 1 1.4–2.0 s later (at 1.9–2.6 s; a miss at 1.9–2.6 s, depth 3 at
+  0.6–0.9 s), and 5 of 5 such jobs deepened the entry to depth 3.
 - **N+1 links** ([0012](docs/adr/0012-n-plus-1-links.md)): with ffmpeg held, segment N was served
   0.06–0.43 s after it was in place with the link, and waited for N+1 without it (Jellyfin 12.4
   and 10.11, local test).

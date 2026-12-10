@@ -5,6 +5,12 @@ when tagging.
 
 ## [Unreleased]
 
+## [0.1.3]
+
+- Resumes fill the init cache: an entry may hold the init and segment 0 alone, what a resume's
+  position-0 job leaves before Jellyfin stops it, and later jobs of the same start deepen it
+  (README.md, "Init cache").
+
 ## [0.1.2]
 
 - Attachment extraction (`-dump_attachment`) runs on the local ffmpeg: on the worker the fonts

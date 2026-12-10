@@ -1,7 +1,7 @@
 # 0008 — The worker replays a cached fMP4 start
 
 - Status: Accepted
-- Date: 2026-12-08, amended 2026-12-09 (mechanism moved to the README)
+- Date: 2026-12-08, amended 2026-12-09 (mechanism moved to the README), 2026-12-10
 
 ## Context
 
@@ -24,6 +24,8 @@ How it works, its key and its bounds: [README.md, "Init cache"](../../README.md#
   file must never differ from what ffmpeg would have served.
 - **Bounded in size and in time**: the stop path's checks must fit inside the relay's 5 s
   ([0003](0003-remote-ffmpeg-dies-with-its-client.md)).
+- **Amended 2026-12-10: an entry may hold only segment 0, and a later job of the same key deepens
+  it**, never the reverse: a resume stops its position-0 job before segment 1 is whole.
 
 ## Consequences
 
