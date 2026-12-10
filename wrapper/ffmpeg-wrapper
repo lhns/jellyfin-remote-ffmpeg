@@ -391,8 +391,8 @@ exec 5<&-
       esac
       mv "$d/out/$name" "$d/f" || return
       # A replayed name is not shipped; ffmpeg's copy is held until known whole (the init at
-      # once, a segment once its successor arrives) and checked. A deeper entry is only ever
-      # built after that check.
+      # once, a segment once its successor arrives, before that successor can deepen the entry)
+      # and checked.
       if [ -n "$hit" ]; then
         [ "$name" != "$px" ] || check
         case $name in
