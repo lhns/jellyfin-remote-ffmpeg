@@ -10,9 +10,10 @@ import os, random, sys, threading, time
 WHOLE = b"#WHOLE#"
 a = sys.argv[1:]
 def put(path, text):  # whole or not at all: the tests read these while a new job rewrites them
-    with open(path + ".tmp", "w") as f:
+    t = "%s.%d" % (path, os.getpid())  # concurrent jobs write the same names
+    with open(t, "w") as f:
         f.write(text)
-    os.rename(path + ".tmp", path)
+    os.rename(t, path)
 if a[-1] == "-":  # the prefetch twin: records itself next to $FAKE_PID, then sleeps $FAKE_TWIN_SLEEP
     import signal
     t = os.path.join(os.path.dirname(os.environ["FAKE_PID"]), "twin.")
