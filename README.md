@@ -60,8 +60,10 @@ with the same arguments if that fails, except a hardware call: one with a hardwa
 (`-init_hw_device`, `-hwaccel*`, `-filter_hw_device`) or a hardware codec or filter (`*_nvenc`,
 `*_cuvid`, `*_qsv`, `*_vaapi`, `*_cuda`, `*_opencl`, `hwupload`, `hwdownload`) in any argument
 but the inputs and the output. That exits 1 at once with `ffmpeg-wrapper: GPU worker
-unreachable; not running a hardware transcode locally`. An empty `FFMPEG_SSH_WORKER` runs
-everything locally. Then:
+unreachable; not running a hardware transcode locally`. Jellyfin's startup probes
+(`-hwaccel_flags +<flag>` on a null source, `-init_hw_device vaapi=…` and `drm=…`/`vulkan=…`
+with no input) still run locally, matched by their exact shape: refused, Jellyfin would turn the
+feature off until it restarts. An empty `FFMPEG_SSH_WORKER` runs everything locally. Then:
 
 - **The remote ffmpeg dies with its client.** sshd kills nothing when a session drops (no pty) and
   ffmpeg ignores stdin EOF, so ffmpeg reads stdin through a relay on the worker, and the wrapper

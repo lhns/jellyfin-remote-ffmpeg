@@ -170,6 +170,38 @@ class Wrapper(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertEqual(self.fallback(name, args), (0, b"", args))
 
+    # Jellyfin's startup probes (EncoderValidator, 10.11 and 12.4), as the argv it passes.
+    PROBES = [
+        ["-loglevel", "quiet", "-hwaccel_flags", "+low_priority", "-hide_banner", "-f", "lavfi", "-i",
+         "nullsrc=s=1x1:d=100", "-f", "null", "-"],
+        ["-v", "verbose", "-hide_banner", "-init_hw_device", "vaapi=va:/dev/dri/renderD128"],
+        ["-v", "verbose", "-hide_banner", "-init_hw_device", "drm=dr:/dev/dri/renderD128", "-init_hw_device",
+         "vulkan=vk@dr"],
+    ]
+
+    def test_startup_probes_fall_back_without_worker(self):
+        for args in self.PROBES:
+            with self.subTest(args=args[:4]):
+                self.assertEqual(self.fallback("ffmpeg", args), (0, b"", args))
+
+    def test_probe_lookalikes_refused_without_worker(self):
+        flag, vaapi, vulkan = self.PROBES
+        cases = [
+            flag[:-1] + ["/cache/o.mp4"],                                  # a real output
+            flag[:3] + ["+low_priority+x"] + flag[4:],                     # another flag value
+            flag[:3] + ["+low priority"] + flag[4:],
+            flag[:8] + ["file:/media/a.mkv"] + flag[9:],                   # a real input
+            flag[:-3] + ["-c:v", "h264_nvenc"] + flag[-3:],
+            vaapi + ["-i", "file:/media/a.mkv", "-c:v", "h264_vaapi", "/cache/o.mp4"],
+            vaapi[:-1] + ["cuda=cu:0"],
+            vulkan[:-1] + ["vulkan=vk@dr", "-i", "file:/media/a.mkv", "/cache/o.mp4"],
+            vulkan[:4] + ["vaapi=va:/dev/dri/renderD128"] + vulkan[5:],
+        ]
+        for args in cases:
+            with self.subTest(args=args):
+                rc, err, ran = self.fallback("ffmpeg", args)
+                self.assertEqual((rc, err, ran), (1, REFUSED, None))
+
     def test_unset_worker_runs_hardware_call_locally(self):
         # The disable switch is deliberate: Jellyfin's host has the hardware then.
         args = ["-hwaccel", "cuda", "-i", "file:/media/a.mkv", "-c:v", "h264_nvenc", "/cache/o.mp4"]
