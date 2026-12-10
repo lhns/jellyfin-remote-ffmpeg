@@ -31,13 +31,27 @@ Set in the Jellyfin container:
 | `FFMPEG_SSH_SHIPDIR` | `/var/cache/ffmpeg-ship` | scratch dir on the worker for playback output and the init cache |
 | `FFMPEG_SSH_BIN` | `/opt/ssh-ffmpeg/bin/ssh` | the ssh to run |
 
+Requirements in the Jellyfin image: bash 5.0 or later, perl and coreutils. Both official and
+Debian-based Jellyfin images have them; the smoke test checks every listed image.
+
+## Worker
+
 The worker needs the paths Jellyfin passes to ffmpeg at the same paths: the media library
 (read-only is enough) and Jellyfin's transcode dir. The ship dir should be local disk, private to
 the worker. Its `authorized_keys` comes from `/etc/ssh-authorized/authorized_keys` (copied at
 start, so a read-only mount with any permissions works); host keys are generated at every start.
 
-Requirements in the Jellyfin image: bash 5.0 or later, perl and coreutils. Both official and
-Debian-based Jellyfin images have them; the smoke test checks every listed image.
+**CUDA pre-warm.** The NVIDIA driver JIT-compiles each ffmpeg build's CUDA filter kernels on first
+use, about 20 s per build, and caches them in `/root/.nv/ComputeCache`, which a new container
+starts without. So once sshd is up, the entrypoint runs each ffmpeg dir once in the background on
+a few synthetic frames: upload, `scale_cuda`, NVDEC, `yadif_cuda`, `bwdif_cuda`,
+`transpose_cuda`, `tonemap_cuda` and `overlay_cuda` (those the build has), `h264_nvenc` and
+`hevc_nvenc`. Each run is under a timeout, at idle CPU and I/O priority; a transcode that starts
+meanwhile just runs alongside. The container log gets one line per dir, `prewarm: <dir>: done in
+<n> s: <jobs>` (with any failed jobs), `prewarm: <dir>: skipped, CUDA init failed` for a driver
+that cannot run that build, or a single `prewarm: skipped, no NVIDIA device`. The pre-warm never
+fails the container. A persistent volume at `/root/.nv` keeps the cache across restarts as well,
+so even the pre-warm finds it compiled; that is optional.
 
 ## Remote ffmpeg
 
@@ -207,7 +221,8 @@ reason for the decision named.
 - `tests/test_*.py`: the wrapper against stubs (ssh that runs the remote command locally, the
   fake ffmpeg and ffprobe in `tests/fakes/`, which write like ffmpeg's HLS muxer). Runs in each
   listed Jellyfin image: `tests/run-unit.sh <image>`.
-- `tests/smoke.sh`: both images built, the wrapper image mounted into each listed Jellyfin image.
+- `tests/smoke.sh`: both images built, the wrapper image mounted into each listed Jellyfin image,
+  the worker's entrypoint (sshd at once, the pre-warm in the background).
 - `tests/e2e/run.sh`: a real Jellyfin, the wrapper image, the worker image and a generated movie;
   playback through the API.
 - `tests/lint.sh`: shellcheck, also on the scripts embedded in the wrapper, and `perl -c`.

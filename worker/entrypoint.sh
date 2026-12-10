@@ -6,4 +6,6 @@ mkdir -p /run/sshd /run/sshd-keys
 # Copied: sshd StrictModes rejects a ConfigMap mount's permissions.
 install -d -m 0700 /root/.ssh
 install -m 0600 /etc/ssh-authorized/authorized_keys /root/.ssh/authorized_keys
+# CUDA kernels compiled now, not in the first transcode; in the background so sshd never waits.
+/usr/local/lib/jellyfin-remote-ffmpeg/prewarm.sh </dev/null &
 exec /usr/sbin/sshd -D -e

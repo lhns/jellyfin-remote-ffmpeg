@@ -14,6 +14,32 @@ ssh-keygen -q -t ed25519 -N "" -f /run/sshd-keys/ssh_host_ed25519_key
 test -d /var/cache/ffmpeg-ship
 '
 
+# The entrypoint as deployed: sshd listens at once as PID 1, the CUDA pre-warm runs in the
+# background. $2 replaces the pre-warm (a slow stub proves sshd does not wait for it).
+# entry <name> <extra Dockerfile line> <log line expected>
+entry() {
+  local t=jrf-smoke-entry-$1 c logs
+  printf 'FROM %s\nRUN mkdir -p /etc/ssh-authorized && : >/etc/ssh-authorized/authorized_keys\n%s\n' \
+    "$worker" "$2" | docker build -q -t "$t" - >/dev/null
+  c=$(docker run -d "$t")
+  for _ in $(seq 1 10); do
+    logs=$(docker logs "$c" 2>&1)
+    grep -q 'Server listening' <<<"$logs" && grep -qx "$3" <<<"$logs" && break
+    sleep 0.5
+  done
+  echo "$logs"
+  grep -q 'Server listening' <<<"$logs" || { echo "sshd not listening within 5 s"; exit 1; }
+  grep -qx "$3" <<<"$logs" || { echo "no pre-warm line: $3"; exit 1; }
+  [ "$(docker exec "$c" cat /proc/1/comm)" = sshd ] || { echo "PID 1 is not sshd"; exit 1; }
+  docker rm -f "$c" >/dev/null
+  docker rmi -f "$t" >/dev/null
+}
+echo "== worker entrypoint, no GPU"
+entry nogpu '' 'prewarm: skipped, no NVIDIA device'
+echo "== worker entrypoint, a pre-warm that takes 60 s"
+entry slow "RUN printf '#!/bin/sh\\necho prewarm: slow stub\\nsleep 60\\n' >/usr/local/lib/jellyfin-remote-ffmpeg/prewarm.sh" \
+  'prewarm: slow stub'
+
 while read -r jf; do
   echo "== wrapper on $jf"
   tag=jrf-smoke:$(printf %s "$jf" | sha256sum | cut -c1-12)
