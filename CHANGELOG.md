@@ -5,9 +5,15 @@ when tagging.
 
 ## [Unreleased]
 
+## [0.1.1]
+
 - The worker pre-warms its CUDA kernels in the background after sshd starts, so the first
   transcode after a worker restart no longer waits about 20 s for the driver's JIT compile.
   A persistent volume at `/root/.nv` also keeps the cache across restarts (README.md, "Worker").
+- Jellyfin's startup capability probes (`-hwaccel_flags`, VA-API and Vulkan device checks) run
+  locally when the worker is unreachable instead of being refused, which made Jellyfin turn
+  those features off until its next restart. Real hardware transcodes stay refused.
+- Renovate tracks the postgres and python images of the end-to-end test.
 
 ## [0.1.0]
 
