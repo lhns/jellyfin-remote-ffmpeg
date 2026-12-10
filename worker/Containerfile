@@ -20,11 +20,12 @@ LABEL org.opencontainers.image.source=https://github.com/lhns/jellyfin-remote-ff
       org.opencontainers.image.description="SSH worker running the jellyfin-ffmpeg builds of several Jellyfin versions side by side"
 COPY --from=src-12 /out/ /
 COPY --from=src-pgsql-10 /out/ /
-COPY setup.sh /usr/local/lib/jellyfin-remote-ffmpeg/setup.sh
+COPY setup.sh prewarm.sh /usr/local/lib/jellyfin-remote-ffmpeg/
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY sshd_config /etc/ssh/sshd_config.d/worker.conf
 # chmod, not COPY --chmod: the classic builder and older Buildah lack it.
-RUN chmod 0755 /usr/local/lib/jellyfin-remote-ffmpeg/setup.sh /usr/local/bin/entrypoint.sh \
+RUN chmod 0755 /usr/local/lib/jellyfin-remote-ffmpeg/setup.sh /usr/local/lib/jellyfin-remote-ffmpeg/prewarm.sh \
+      /usr/local/bin/entrypoint.sh \
  && /usr/local/lib/jellyfin-remote-ffmpeg/setup.sh
 EXPOSE 22
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

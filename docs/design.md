@@ -16,6 +16,7 @@ worker/
   collect.sh          runs in each source image: copies its jellyfin-ffmpeg, records the source
   ffmpeg-shim         <dir>/ffmpeg and <dir>/ffprobe: run dist/ with this version's libraries
   setup.sh            final stage: system libraries, sshd, the build-time checks
+  prewarm.sh          started by entrypoint.sh: compiles the CUDA kernels once per start
   sshd_config         /etc/ssh/sshd_config.d/worker.conf
   entrypoint.sh       host key per start, authorized_keys, sshd
 tests/

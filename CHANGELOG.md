@@ -5,6 +5,10 @@ when tagging.
 
 ## [Unreleased]
 
+- The worker pre-warms its CUDA kernels in the background after sshd starts, so the first
+  transcode after a worker restart no longer waits about 20 s for the driver's JIT compile.
+  A persistent volume at `/root/.nv` also keeps the cache across restarts (README.md, "Worker").
+
 ## [0.1.0]
 
 First release. Two images, built and tagged together:
